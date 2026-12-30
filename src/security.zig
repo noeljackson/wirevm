@@ -50,13 +50,13 @@ pub fn applyJailer(j: JailerConfig) bool {
     if (j.uid != 0) {
         if (linux.E.init(linux.setresuid(j.uid, j.uid, j.uid)) != .SUCCESS) return false;
     }
+    _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 0, 0, 0, 0);
     applyProcessHardening();
     return true;
 }
 
-// Process-wide hardening: non-dumpable, no new privs, Spectre v2 + SSB mitigations
+// Process-wide hardening: no new privs, Spectre v2 + SSB mitigations
 pub fn applyProcessHardening() void {
-    _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 0, 0, 0, 0);
     _ = linux.prctl(@intFromEnum(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0);
     // PR_SET_SPECULATION_CTRL (53): PR_SPEC_STORE_BYPASS (0) & PR_SPEC_INDIRECT_BRANCH (1) -> FORCE_DISABLE (1 << 3)
     _ = linux.prctl(53, 0, 1 << 3, 0, 0);

@@ -79,8 +79,9 @@ fn emitVirtioMmioAml(mem: kvm.GuestMem, pos: u64, slot: u32) !u64 {
 }
 
 pub fn writeAcpiTables(mem: kvm.GuestMem, boot_vcpus: u32, max_vcpus: u32, num_mmio_devs: u32) !void {
-    // 1. DSDT
-    const dsdt_aml_len: u32 = 7 + 52 + num_mmio_devs * 61;
+    // 1. DSDT (Scope(_SB_) + root Name(_S5_, Package(4){5, 0, 0, 0}) for HW_REDUCED_ACPI S5 poweroff)
+    const s5_aml = [_]u8{ 0x08, '_', 'S', '5', '_', 0x12, 0x07, 0x04, 0x0a, 0x05, 0x00, 0x00, 0x00 };
+    const dsdt_aml_len: u32 = 7 + 52 + num_mmio_devs * 61 + @as(u32, @intCast(s5_aml.len));
     const dsdt_len: u32 = 36 + dsdt_aml_len;
     try writeSdtHeader(mem, ACPI_DSDT_GPA, "DSDT", dsdt_len, 2);
     var p = ACPI_DSDT_GPA + 36;
@@ -96,9 +97,10 @@ pub fn writeAcpiTables(mem: kvm.GuestMem, boot_vcpus: u32, max_vcpus: u32, num_m
     for (0..num_mmio_devs) |s| {
         p = try emitVirtioMmioAml(mem, p, @intCast(s));
     }
+    try mem.writeBytes(p, &s5_aml);
     try mem.writeInt(u8, ACPI_DSDT_GPA + 9, acpiChecksum(mem, ACPI_DSDT_GPA, dsdt_len));
 
-    // 2. FADT (rev 6, HW_REDUCED_ACPI)
+    // 2. FADT (rev 6, HW_REDUCED_ACPI + SLEEP_CONTROL_REG/SLEEP_STATUS_REG at 0x3c0/0x3c1)
     const fadt_len: u32 = 276;
     try writeSdtHeader(mem, ACPI_FADT_GPA, "FACP", fadt_len, 6);
     try mem.writeInt(u32, ACPI_FADT_GPA + 40, @intCast(ACPI_DSDT_GPA));
@@ -109,6 +111,12 @@ pub fn writeAcpiTables(mem: kvm.GuestMem, boot_vcpus: u32, max_vcpus: u32, num_m
     try mem.writeInt(u64, ACPI_FADT_GPA + 120, 0x64);
     try mem.writeInt(u8, ACPI_FADT_GPA + 128, 0xfe);
     try mem.writeInt(u64, ACPI_FADT_GPA + 140, ACPI_DSDT_GPA);
+    // SLEEP_CONTROL_REG (offset 244): SystemIO 8-bit at 0x3c0
+    try mem.writeBytes(ACPI_FADT_GPA + 244, &[_]u8{ 1, 8, 0, 1 });
+    try mem.writeInt(u64, ACPI_FADT_GPA + 248, 0x3c0);
+    // SLEEP_STATUS_REG (offset 256): SystemIO 8-bit at 0x3c1
+    try mem.writeBytes(ACPI_FADT_GPA + 256, &[_]u8{ 1, 8, 0, 1 });
+    try mem.writeInt(u64, ACPI_FADT_GPA + 260, 0x3c1);
     try mem.writeInt(u8, ACPI_FADT_GPA + 9, acpiChecksum(mem, ACPI_FADT_GPA, fadt_len));
 
     // 3. MADT

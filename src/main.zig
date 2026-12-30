@@ -325,8 +325,8 @@ fn buildConfigJson(alloc: std.mem.Allocator, cfg: *const CliConfig) ![]u8 {
     for (cfg.disks.items, 0..) |d, i| {
         if (i > 0) try w.writeByte(',');
         try w.print(
-            "{{\"path\":\"{s}\",\"readonly\":{},\"direct\":{},\"vhost_user\":false,\"id\":\"{s}\",\"serial\":\"{s}\",\"image_type\":\"Raw\"}}",
-            .{ d.path, d.readonly, d.direct, d.id, d.serial },
+            "{{\"path\":\"{s}\",\"readonly\":{},\"direct\":{},\"vhost_user\":false,\"backing_files\":false,\"sparse\":{},\"id\":\"{s}\",\"serial\":\"{s}\",\"image_type\":\"Raw\",\"lock_granularity\":\"Full\"}}",
+            .{ d.path, d.readonly, d.direct, !d.readonly, d.id, d.serial },
         );
     }
     try w.writeAll("],\"fs\":[");
@@ -523,9 +523,15 @@ fn vcpuLoop(ctx: VcpuCtx) void {
                         kvm_run[doff] = ctx.ser.pioIn(port);
                     }
                 }
-            } else if (port == 0x64 and dir == kvm.KVM_EXIT_IO_OUT and kvm_run[@intCast(data_off)] == 0xfe) {
+            } else if ((port == 0x64 and dir == kvm.KVM_EXIT_IO_OUT and kvm_run[@intCast(data_off)] == 0xfe) or
+                (port == 0x3c0 and dir == kvm.KVM_EXIT_IO_OUT and (kvm_run[@intCast(data_off)] & 0x20) != 0) or
+                (port == 0xcf9 and dir == kvm.KVM_EXIT_IO_OUT and (kvm_run[@intCast(data_off)] & 0x06) != 0))
+            {
                 kvm.requestShutdown();
                 break;
+            } else if ((port == 0x3c0 or port == 0x3c1) and dir == kvm.KVM_EXIT_IO_IN) {
+                const doff: usize = @intCast(data_off);
+                @memset(kvm_run[doff .. doff + count * size], 0);
             } else if (dir == kvm.KVM_EXIT_IO_IN) {
                 const doff: usize = @intCast(data_off);
                 @memset(kvm_run[doff .. doff + count * size], 0xff);
@@ -577,12 +583,17 @@ fn vsockPollerLoop(ctx: PollerCtx) void {
                 pfds[nfds] = .{ .fd = vs.listen_fd, .events = posix.POLL.IN, .revents = 0 };
                 nfds += 1;
             }
+            if (vs.rx_kick_fd >= 0 and nfds < 64) {
+                pfds[nfds] = .{ .fd = vs.rx_kick_fd, .events = posix.POLL.IN, .revents = 0 };
+                nfds += 1;
+            }
             if (vs.tx_kick_fd >= 0 and nfds < 64) {
                 pfds[nfds] = .{ .fd = vs.tx_kick_fd, .events = posix.POLL.IN, .revents = 0 };
                 nfds += 1;
             }
+            const rx_ready = vs.queues[0].peekAvail(ctx.guest_mem) != null;
             for (vs.conns.items) |c| {
-                if (c.fd >= 0 and nfds < 64) {
+                if (c.fd >= 0 and !c.pending_host_ok and rx_ready and c.peerCredit() > 0 and nfds < 64) {
                     pfds[nfds] = .{ .fd = c.fd, .events = posix.POLL.IN, .revents = 0 };
                     nfds += 1;
                 }

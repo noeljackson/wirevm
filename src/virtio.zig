@@ -84,6 +84,18 @@ pub const VirtQueue = struct {
         return p.*;
     }
 
+    pub inline fn peekAvail(self: VirtQueue, mem: kvm.GuestMem) ?u16 {
+        if (!self.ready or self.size == 0 or (self.avail_gpa & 1) != 0) return null;
+        const idx_gpa = std.math.add(u64, self.avail_gpa, 2) catch return null;
+        const idx_off = mem.gpaToOff(idx_gpa, 2) orelse return null;
+        const avail_idx = @atomicLoad(u16, @as(*const u16, @ptrCast(@alignCast(mem.base + idx_off))), .acquire);
+        if (avail_idx == self.next_avail) return null;
+        const ring_slot = self.next_avail % self.size;
+        const ent_gpa = std.math.add(u64, self.avail_gpa, 4 + @as(u64, ring_slot) * 2) catch return null;
+        const ent_off = mem.gpaToOff(ent_gpa, 2) orelse return null;
+        return @atomicLoad(u16, @as(*const u16, @ptrCast(@alignCast(mem.base + ent_off))), .acquire);
+    }
+
     pub inline fn popAvail(self: *VirtQueue, mem: kvm.GuestMem) ?u16 {
         if (!self.ready or self.size == 0 or (self.avail_gpa & 1) != 0) return null;
         const idx_gpa = std.math.add(u64, self.avail_gpa, 2) catch return null;

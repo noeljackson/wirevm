@@ -42,7 +42,25 @@ const VsockConn = struct {
     host_port: u32,
     fwd_cnt: u32 = 0,
     last_credit_sent: u32 = 0,
+    peer_buf_alloc: u32 = 65536,
+    peer_fwd_cnt: u32 = 0,
+    tx_cnt: u32 = 0,
+    credit_req_sent: bool = false,
     pending_host_ok: bool = false,
+
+    pub fn peerCredit(self: VsockConn) u32 {
+        const in_flight = self.tx_cnt -% self.peer_fwd_cnt;
+        if (in_flight >= self.peer_buf_alloc) return 0;
+        return self.peer_buf_alloc - in_flight;
+    }
+
+    fn updatePeerCredit(self: *VsockConn, hdr: VsockHdr) void {
+        if (hdr.buf_alloc > 0) self.peer_buf_alloc = hdr.buf_alloc;
+        if (hdr.fwd_cnt != self.peer_fwd_cnt) {
+            self.peer_fwd_cnt = hdr.fwd_cnt;
+            self.credit_req_sent = false;
+        }
+    }
 };
 
 pub const VirtioVsock = struct {
@@ -55,6 +73,7 @@ pub const VirtioVsock = struct {
     id: []const u8,
     listen_fd: i32 = -1,
     next_host_port: u32 = 10000,
+    rx_kick_fd: i32 = -1,
     tx_kick_fd: i32 = -1,
     conns: std.ArrayList(VsockConn),
 
@@ -102,21 +121,24 @@ pub const VirtioVsock = struct {
     pub fn mmioWrite(self: *VirtioVsock, vm_fd: i32, mem: kvm.GuestMem, off: u64, val: u32) void {
         if (off >= virtio.REG_CONFIG_BASE) return;
         const notify = self.mmio.writeReg(off, val, &self.queues);
-        if (off == virtio.REG_QUEUE_READY and val != 0 and self.mmio.queue_sel == 1 and self.tx_kick_fd < 0 and vm_fd >= 0) {
-            const kfd: i32 = @intCast(linux.eventfd(0, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC));
-            if (kfd >= 0) {
-                const mmio_gpa = kvm.VIRTIO_MMIO_BASE_GPA + @as(u64, self.slot) * kvm.VIRTIO_MMIO_STRIDE;
-                var ioev = kvm.KvmIoeventfd{
-                    .datamatch = 1,
-                    .addr = mmio_gpa + virtio.REG_QUEUE_NOTIFY,
-                    .len = 4,
-                    .fd = kfd,
-                    .flags = kvm.KVM_IOEVENTFD_FLAG_DATAMATCH,
-                };
-                if (kvm.ioctlRaw(vm_fd, kvm.KVM_IOEVENTFD, @intFromPtr(&ioev)) == 0) {
-                    self.tx_kick_fd = kfd;
-                } else {
-                    posix.close(kfd);
+        if (off == virtio.REG_QUEUE_READY and val != 0 and (self.mmio.queue_sel == 0 or self.mmio.queue_sel == 1) and vm_fd >= 0) {
+            const target_fd = if (self.mmio.queue_sel == 0) &self.rx_kick_fd else &self.tx_kick_fd;
+            if (target_fd.* < 0) {
+                const kfd: i32 = @intCast(linux.eventfd(0, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC));
+                if (kfd >= 0) {
+                    const mmio_gpa = kvm.VIRTIO_MMIO_BASE_GPA + @as(u64, self.slot) * kvm.VIRTIO_MMIO_STRIDE;
+                    var ioev = kvm.KvmIoeventfd{
+                        .datamatch = self.mmio.queue_sel,
+                        .addr = mmio_gpa + virtio.REG_QUEUE_NOTIFY,
+                        .len = 4,
+                        .fd = kfd,
+                        .flags = kvm.KVM_IOEVENTFD_FLAG_DATAMATCH,
+                    };
+                    if (kvm.ioctlRaw(vm_fd, kvm.KVM_IOEVENTFD, @intFromPtr(&ioev)) == 0) {
+                        target_fd.* = kfd;
+                    } else {
+                        posix.close(kfd);
+                    }
                 }
             }
         }
@@ -125,7 +147,22 @@ pub const VirtioVsock = struct {
         }
     }
 
-    fn sendRxPacket(self: *VirtioVsock, vm_fd: i32, mem: kvm.GuestMem, hdr: VsockHdr, payload: []const u8) bool {
+    fn peekRxPayloadCap(self: VirtioVsock, mem: kvm.GuestMem) ?usize {
+        const head = self.queues[0].peekAvail(mem) orelse return null;
+        var total_w: usize = 0;
+        var cur_idx = head;
+        var steps: u32 = 0;
+        while (steps < 64) : (steps += 1) {
+            const d = self.queues[0].readDesc(mem, cur_idx) orelse break;
+            if ((d.flags & virtio.VRING_DESC_F_WRITE) != 0) total_w += d.len;
+            if ((d.flags & virtio.VRING_DESC_F_NEXT) == 0) break;
+            cur_idx = d.next;
+        }
+        if (total_w <= VSOCK_HDR_LEN) return 0;
+        return total_w - VSOCK_HDR_LEN;
+    }
+
+    fn sendRxPacketNoIrq(self: *VirtioVsock, mem: kvm.GuestMem, hdr: VsockHdr, payload: []const u8) bool {
         const head = self.queues[0].popAvail(mem) orelse return false;
         const h_bytes = std.mem.asBytes(&hdr)[0..VSOCK_HDR_LEN];
         var h_off: usize = 0;
@@ -154,6 +191,11 @@ pub const VirtioVsock = struct {
             cur_idx = d.next;
         }
         self.queues[0].pushUsed(mem, head, @intCast(h_off + p_off));
+        return true;
+    }
+
+    fn sendRxPacket(self: *VirtioVsock, vm_fd: i32, mem: kvm.GuestMem, hdr: VsockHdr, payload: []const u8) bool {
+        if (!self.sendRxPacketNoIrq(mem, hdr, payload)) return false;
         self.mmio.raiseIrq(vm_fd);
         return true;
     }
@@ -208,7 +250,13 @@ pub const VirtioVsock = struct {
 
             if (hdr.op == VSOCK_OP_REQUEST) {
                 if (self.connectHostUnix(hdr.dst_port)) |fd| {
-                    self.conns.append(.{ .fd = fd, .guest_port = hdr.src_port, .host_port = hdr.dst_port }) catch {
+                    self.conns.append(.{
+                        .fd = fd,
+                        .guest_port = hdr.src_port,
+                        .host_port = hdr.dst_port,
+                        .peer_buf_alloc = if (hdr.buf_alloc > 0) hdr.buf_alloc else 65536,
+                        .peer_fwd_cnt = hdr.fwd_cnt,
+                    }) catch {
                         posix.close(fd);
                     };
                     _ = self.sendRxPacket(vm_fd, mem, .{
@@ -240,6 +288,7 @@ pub const VirtioVsock = struct {
             } else if (hdr.op == VSOCK_OP_RESPONSE) {
                 // Guest accepted a host-initiated CONNECT <port>\n
                 if (self.findConn(hdr.src_port, hdr.dst_port)) |conn| {
+                    conn.updatePeerCredit(hdr);
                     if (conn.pending_host_ok) {
                         conn.pending_host_ok = false;
                         var ok_buf: [32]u8 = undefined;
@@ -247,8 +296,13 @@ pub const VirtioVsock = struct {
                         _ = posix.write(conn.fd, ok_msg) catch {};
                     }
                 }
+            } else if (hdr.op == VSOCK_OP_CREDIT_UPDATE) {
+                if (self.findConn(hdr.src_port, hdr.dst_port)) |conn| {
+                    conn.updatePeerCredit(hdr);
+                }
             } else if (hdr.op == VSOCK_OP_RW) {
                 if (self.findConn(hdr.src_port, hdr.dst_port)) |conn| {
+                    conn.updatePeerCredit(hdr);
                     var iovs: [64]posix.iovec_const = undefined;
                     var niov: usize = 0;
                     var rem: usize = hdr.len;
@@ -386,6 +440,10 @@ pub const VirtioVsock = struct {
                 posix.close(cfd);
             }
         }
+        if (self.rx_kick_fd >= 0) {
+            var cnt: u64 = 0;
+            _ = posix.read(self.rx_kick_fd, std.mem.asBytes(&cnt)) catch 0;
+        }
         if (self.tx_kick_fd >= 0) {
             var cnt: u64 = 0;
             if ((posix.read(self.tx_kick_fd, std.mem.asBytes(&cnt)) catch 0) > 0) {
@@ -393,6 +451,7 @@ pub const VirtioVsock = struct {
             }
         }
         var rx_buf: [65536]u8 = undefined;
+        var sent_any_rx = false;
         var i: usize = 0;
         while (i < self.conns.items.len) {
             const c = &self.conns.items[i];
@@ -400,44 +459,75 @@ pub const VirtioVsock = struct {
                 i += 1;
                 continue;
             }
-            const n = posix.read(c.fd, &rx_buf) catch |err| switch (err) {
-                error.WouldBlock => {
-                    i += 1;
-                    continue;
-                },
-                else => 0,
-            };
-            if (n > 0) {
-                _ = kvm.g_stat_vsock_rx_bytes.fetchAdd(n, .monotonic);
-                _ = self.sendRxPacket(vm_fd, mem, .{
-                    .src_cid = VSOCK_HOST_CID,
-                    .dst_cid = self.cid,
-                    .src_port = c.host_port,
-                    .dst_port = c.guest_port,
-                    .len = @intCast(n),
-                    .sock_type = VSOCK_TYPE_STREAM,
-                    .op = VSOCK_OP_RW,
-                    .flags = 0,
-                    .buf_alloc = VSOCK_BUF_ALLOC,
-                    .fwd_cnt = c.fwd_cnt,
-                }, rx_buf[0..n]);
-                i += 1;
-            } else {
-                _ = self.sendRxPacket(vm_fd, mem, .{
-                    .src_cid = VSOCK_HOST_CID,
-                    .dst_cid = self.cid,
-                    .src_port = c.host_port,
-                    .dst_port = c.guest_port,
-                    .len = 0,
-                    .sock_type = VSOCK_TYPE_STREAM,
-                    .op = VSOCK_OP_SHUTDOWN,
-                    .flags = 3,
-                    .buf_alloc = VSOCK_BUF_ALLOC,
-                    .fwd_cnt = c.fwd_cnt,
-                }, &.{});
-                posix.close(c.fd);
-                _ = self.conns.swapRemove(i);
+            var closed = false;
+            var pkts: u32 = 0;
+            while (pkts < 64) : (pkts += 1) {
+                const cap = self.peekRxPayloadCap(mem) orelse break;
+                if (cap == 0) break;
+                const credit = c.peerCredit();
+                if (credit == 0) {
+                    if (!c.credit_req_sent) {
+                        if (self.sendRxPacketNoIrq(mem, .{
+                            .src_cid = VSOCK_HOST_CID,
+                            .dst_cid = self.cid,
+                            .src_port = c.host_port,
+                            .dst_port = c.guest_port,
+                            .len = 0,
+                            .sock_type = VSOCK_TYPE_STREAM,
+                            .op = VSOCK_OP_CREDIT_REQUEST,
+                            .flags = 0,
+                            .buf_alloc = VSOCK_BUF_ALLOC,
+                            .fwd_cnt = c.fwd_cnt,
+                        }, &.{})) {
+                            c.credit_req_sent = true;
+                            sent_any_rx = true;
+                        }
+                    }
+                    break;
+                }
+                const want = @min(rx_buf.len, @min(cap, @as(usize, credit)));
+                const n = posix.read(c.fd, rx_buf[0..want]) catch |err| switch (err) {
+                    error.WouldBlock => break,
+                    else => 0,
+                };
+                if (n > 0) {
+                    _ = kvm.g_stat_vsock_rx_bytes.fetchAdd(n, .monotonic);
+                    c.tx_cnt +%= @intCast(n);
+                    _ = self.sendRxPacketNoIrq(mem, .{
+                        .src_cid = VSOCK_HOST_CID,
+                        .dst_cid = self.cid,
+                        .src_port = c.host_port,
+                        .dst_port = c.guest_port,
+                        .len = @intCast(n),
+                        .sock_type = VSOCK_TYPE_STREAM,
+                        .op = VSOCK_OP_RW,
+                        .flags = 0,
+                        .buf_alloc = VSOCK_BUF_ALLOC,
+                        .fwd_cnt = c.fwd_cnt,
+                    }, rx_buf[0..n]);
+                    sent_any_rx = true;
+                } else {
+                    _ = self.sendRxPacketNoIrq(mem, .{
+                        .src_cid = VSOCK_HOST_CID,
+                        .dst_cid = self.cid,
+                        .src_port = c.host_port,
+                        .dst_port = c.guest_port,
+                        .len = 0,
+                        .sock_type = VSOCK_TYPE_STREAM,
+                        .op = VSOCK_OP_SHUTDOWN,
+                        .flags = 3,
+                        .buf_alloc = VSOCK_BUF_ALLOC,
+                        .fwd_cnt = c.fwd_cnt,
+                    }, &.{});
+                    sent_any_rx = true;
+                    posix.close(c.fd);
+                    _ = self.conns.swapRemove(i);
+                    closed = true;
+                    break;
+                }
             }
+            if (!closed) i += 1;
         }
+        if (sent_any_rx) self.mmio.raiseIrq(vm_fd);
     }
 };

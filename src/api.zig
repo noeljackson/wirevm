@@ -174,7 +174,7 @@ fn handleConn(cfd: i32, ctx: *ApiCtx) void {
             const cfg_slice = if (ctx.config_json.len > 0) ctx.config_json else "{}";
             const out = std.fmt.bufPrint(
                 &b,
-                "{{\"state\":\"{s}\",\"vcpus\":{d},\"max_vcpus\":{d},\"memory_actual_size\":{d},\"config\":{s}}}",
+                "{{\"state\":\"{s}\",\"vcpus\":{d},\"max_vcpus\":{d},\"memory_actual_size\":{d},\"device_tree\":{{}},\"config\":{s}}}",
                 .{ st, kvm.g_desired_vcpus.load(.acquire), ctx.max_vcpus, ctx.guest_mem.size, cfg_slice },
             ) catch "{}";
             sendHttp(cfd, "200 OK", out, keep_alive);
