@@ -117,7 +117,8 @@ fn handleConn(cfd: i32, ctx: *ApiCtx) void {
                 const dir = buf[3 .. 3 + dlen];
                 var sp_buf: [256]u8 = undefined;
                 var mp_buf: [256]u8 = undefined;
-                const sp = std.fmt.bufPrint(&sp_buf, "{s}/state.bin", .{dir}) catch "";
+                const sp_json = std.fmt.bufPrint(&sp_buf, "{s}/state.json", .{dir}) catch "";
+                const sp = if (std.fs.cwd().access(sp_json, .{})) |_| sp_json else |_| (std.fmt.bufPrint(&sp_buf, "{s}/state.bin", .{dir}) catch "");
                 const mp = std.fmt.bufPrint(&mp_buf, "{s}/memory-ranges", .{dir}) catch "";
                 const ok = if (snap.prewarmRestoreNow(ctx.vm_fd, ctx.num_vcpus, ctx.guest_mem.base, ctx.guest_mem.size, sp, mp)) |_| true else |_| false;
                 if (ok) {
@@ -257,7 +258,7 @@ fn handleConn(cfd: i32, ctx: *ApiCtx) void {
             var p2: [256]u8 = undefined;
             var p3: [256]u8 = undefined;
             const cfg_p = std.fmt.bufPrint(&p1, "{s}/config.json", .{dir}) catch "";
-            const st_p = std.fmt.bufPrint(&p2, "{s}/state.bin", .{dir}) catch "";
+            const st_p = std.fmt.bufPrint(&p2, "{s}/state.json", .{dir}) catch "";
             const mem_p = std.fmt.bufPrint(&p3, "{s}/memory-ranges", .{dir}) catch "";
 
             const cfd_out = posix.open(cfg_p, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600) catch {
@@ -290,7 +291,8 @@ fn handleConn(cfd: i32, ctx: *ApiCtx) void {
             const dir = if (std.mem.startsWith(u8, src_url, "file://")) src_url[7..] else src_url;
             var sp_buf: [256]u8 = undefined;
             var mp_buf: [256]u8 = undefined;
-            const sp = std.fmt.bufPrint(&sp_buf, "{s}/state.bin", .{dir}) catch "";
+            const sp_json = std.fmt.bufPrint(&sp_buf, "{s}/state.json", .{dir}) catch "";
+            const sp = if (std.fs.cwd().access(sp_json, .{})) |_| sp_json else |_| (std.fmt.bufPrint(&sp_buf, "{s}/state.bin", .{dir}) catch "");
             const mp = std.fmt.bufPrint(&mp_buf, "{s}/memory-ranges", .{dir}) catch "";
             if (snap.prewarmRestoreNow(ctx.vm_fd, ctx.num_vcpus, ctx.guest_mem.base, ctx.guest_mem.size, sp, mp)) |_| {
                 ctx.cb.restore_mmio(ctx.cb.ctx_ptr);

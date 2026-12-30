@@ -943,7 +943,8 @@ pub fn main() !void {
     } else if (cfg.restore_dir) |rdir| {
         is_restore = true;
         var sp_buf: [256]u8 = undefined;
-        const sp = try std.fmt.bufPrint(&sp_buf, "{s}/state.bin", .{rdir});
+        const sp_json = try std.fmt.bufPrint(&sp_buf, "{s}/state.json", .{rdir});
+        const sp = if (std.fs.cwd().access(sp_json, .{})) |_| sp_json else |_| try std.fmt.bufPrint(&sp_buf, "{s}/state.bin", .{rdir});
         num_vcpus = try snap.loadStateFile(sp);
         max_vcpus = @max(max_vcpus, num_vcpus);
         snap.applyVmState(vm_fd);
@@ -1131,6 +1132,10 @@ const BareCreateDoc = struct {
     cpus: ?SnapCfgCpus = null,
     memory: ?SnapCfgMem = null,
     payload: ?BarePayload = null,
+    disks: ?[]const SnapCfgDisk = null,
+    vsock: ?SnapCfgVsock = null,
+    fs: ?[]const SnapCfgFs = null,
+    rng: ?SnapCfgRng = null,
     serial: ?SnapCfgSerial = null,
     landlock_enable: ?bool = null,
     landlock_rules: ?[]const SnapCfgLlRule = null,
@@ -1196,6 +1201,32 @@ fn runBareVmmMode(api_sock: []const u8, seccomp_enable: bool) !void {
             kvm.initVmX86(s.vm_fd) catch return false;
 
             const gm = kvm.GuestMem{ .base = ram, .size = mem_size };
+            if (doc.disks) |ds| {
+                for (ds, 0..) |d, di| {
+                    const slot: u32 = @intCast(di);
+                    const did = d.id orelse "disk";
+                    const blk = virtio_blk.VirtioBlk.open(s.alloc, .{
+                        .path = d.path,
+                        .id = did,
+                        .serial = d.serial orelse did,
+                        .readonly = d.readonly orelse false,
+                        .direct = d.direct orelse false,
+                    }, slot, kvm.VIRTIO_MMIO_BASE_IRQ + slot) catch return false;
+                    s.bus.disks.append(blk) catch return false;
+                }
+            }
+            if (doc.rng) |r| {
+                const slot = s.bus.totalSlots();
+                s.bus.rng = virtio.VirtioRng.open(r.src orelse "/dev/urandom", kvm.VIRTIO_MMIO_BASE_IRQ + slot) catch null;
+            }
+            if (doc.vsock) |v| {
+                const slot = s.bus.totalSlots();
+                s.bus.vsock = virtio_vsock.VirtioVsock.init(s.alloc, .{
+                    .cid = v.cid,
+                    .socket_path = v.socket,
+                    .id = v.id orelse "cw-vsock",
+                }, slot, kvm.VIRTIO_MMIO_BASE_IRQ + slot);
+            }
             acpi.writeAcpiTables(gm, num_vcpus, max_vcpus, s.bus.totalSlots()) catch return false;
             s.entry_gpa = pvh.loadPvhKernel(gm, kpath, pay.initramfs, cmdline) catch return false;
 
@@ -1206,6 +1237,9 @@ fn runBareVmmMode(api_sock: []const u8, seccomp_enable: bool) !void {
                     for (rl) |r| {
                         rules.append(.{ .path = r.path, .allow_write = std.mem.eql(u8, r.access orelse "ro", "rw") }) catch {};
                     }
+                }
+                if (doc.vsock) |v| {
+                    rules.append(.{ .path = parentDirOf(v.socket), .allow_write = true }) catch {};
                 }
                 _ = sec.applyLandlock(rules.items);
             }
@@ -1219,6 +1253,18 @@ fn runBareVmmMode(api_sock: []const u8, seccomp_enable: bool) !void {
 
         fn spawnVcpus(s: *@This(), is_restore: bool) bool {
             kvm.vcpuSignalsInit(s.api_ctx.num_vcpus, s.api_ctx.max_vcpus);
+            if (s.bus.vsock != null or s.bus.net != null) {
+                if (std.Thread.spawn(.{ .stack_size = 256 * 1024 }, vsockPollerLoop, .{PollerCtx{
+                    .vm_fd = s.vm_fd,
+                    .guest_mem = s.api_ctx.guest_mem,
+                    .mmio_mu = s.mmio_mu,
+                    .mmio = s.bus,
+                }})) |th| s.vcpu_threads.append(th) catch {} else |_| {}
+            }
+            for (s.bus.disks.items) |*d| {
+                if (std.Thread.spawn(.{ .stack_size = 512 * 1024 }, virtio_blk.blkWorkerLoop, .{d.workers[0]})) |th| s.vcpu_threads.append(th) catch {} else |_| {}
+                if (std.Thread.spawn(.{ .stack_size = 512 * 1024 }, virtio_blk.blkWorkerLoop, .{d.workers[1]})) |th| s.vcpu_threads.append(th) catch {} else |_| {}
+            }
             for (0..s.api_ctx.max_vcpus) |id| {
                 const th = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, vcpuLoop, .{VcpuCtx{
                     .kvm_fd = s.kvm_fd,
