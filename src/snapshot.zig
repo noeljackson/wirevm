@@ -57,6 +57,10 @@ pub const VcpuSnapshot = extern struct {
     xcrs: [392]u8 = .{0} ** 392,
     mp_state: kvm.KvmMpState = .{},
     vcpu_events: [64]u8 = .{0} ** 64,
+    debugregs: [128]u8 = .{0} ** 128,
+    tsc_khz: u32 = 0,
+    has_cpuid: u32 = 0,
+    cpuid: kvm.KvmCpuid2Buf = .{ .nent = 0 },
     msr_vals: [SAVED_MSRS.len]u64 = .{0} ** SAVED_MSRS.len,
 };
 
@@ -114,6 +118,13 @@ pub fn saveStateFile(vm_fd: i32, num_vcpus: u32, path: []const u8) !void {
             _ = kvm.ioctlRaw(vfd, kvm.KVM_GET_XCRS, @intFromPtr(&vs.xcrs));
             _ = kvm.ioctlRaw(vfd, kvm.KVM_GET_MP_STATE, @intFromPtr(&vs.mp_state));
             _ = kvm.ioctlRaw(vfd, kvm.KVM_GET_VCPU_EVENTS, @intFromPtr(&vs.vcpu_events));
+            _ = kvm.ioctlRaw(vfd, kvm.KVM_GET_DEBUGREGS, @intFromPtr(&vs.debugregs));
+            const tsc_r = kvm.ioctlRaw(vfd, kvm.KVM_GET_TSC_KHZ, 0);
+            if (tsc_r > 0) vs.tsc_khz = @intCast(tsc_r);
+            vs.cpuid.nent = 256;
+            if (kvm.ioctlRaw(vfd, kvm.KVM_GET_CPUID2, @intFromPtr(&vs.cpuid)) == 0) {
+                vs.has_cpuid = 1;
+            }
             var msrs = KvmMsrsBuf{};
             for (SAVED_MSRS, 0..) |idx, m| msrs.entries[m] = .{ .index = idx };
             if (kvm.ioctlRaw(vfd, kvm.KVM_GET_MSRS, @intFromPtr(&msrs)) >= 0) {
@@ -181,6 +192,13 @@ fn applyVmStateFrom(vm_fd: i32, hdr: *const VmStateHeader) void {
 }
 
 fn applyVcpuStateFrom(vcpu_fd: i32, vs: *const VcpuSnapshot) void {
+    @setRuntimeSafety(true);
+    if (vs.has_cpuid != 0 and vs.cpuid.nent > 0 and vs.cpuid.nent <= 256) {
+        _ = kvm.ioctlRaw(vcpu_fd, kvm.KVM_SET_CPUID2, @intFromPtr(&vs.cpuid));
+    }
+    if (vs.tsc_khz > 0) {
+        _ = kvm.ioctlRaw(vcpu_fd, kvm.KVM_SET_TSC_KHZ, vs.tsc_khz);
+    }
     _ = kvm.ioctlRaw(vcpu_fd, kvm.KVM_SET_SREGS, @intFromPtr(&vs.sregs));
     _ = kvm.ioctlRaw(vcpu_fd, kvm.KVM_SET_REGS, @intFromPtr(&vs.regs));
     _ = kvm.ioctlRaw(vcpu_fd, kvm.KVM_SET_LAPIC, @intFromPtr(&vs.lapic));
@@ -188,6 +206,7 @@ fn applyVcpuStateFrom(vcpu_fd: i32, vs: *const VcpuSnapshot) void {
     _ = kvm.ioctlRaw(vcpu_fd, kvm.KVM_SET_XCRS, @intFromPtr(&vs.xcrs));
     _ = kvm.ioctlRaw(vcpu_fd, kvm.KVM_SET_MP_STATE, @intFromPtr(&vs.mp_state));
     _ = kvm.ioctlRaw(vcpu_fd, kvm.KVM_SET_VCPU_EVENTS, @intFromPtr(&vs.vcpu_events));
+    _ = kvm.ioctlRaw(vcpu_fd, kvm.KVM_SET_DEBUGREGS, @intFromPtr(&vs.debugregs));
     var msrs = KvmMsrsBuf{};
     for (SAVED_MSRS, 0..) |idx, m| {
         msrs.entries[m] = .{ .index = idx, .data = vs.msr_vals[m] };
@@ -214,9 +233,19 @@ fn pageIsNonZero(page: *const [4096]u8) bool {
 
 var g_inc_bmap: [32768]u8 = .{0} ** 32768; // Covers up to 1 GiB RAM without heap alloc
 
-// Sparse + incremental KVM_GET_DIRTY_LOG memory writer
-pub fn writeMemorySparse(alloc: std.mem.Allocator, vm_fd: i32, ram: [*]const u8, ram_size: u64, path: []const u8) !void {
+const FICLONE: u32 = 0x40049409;
+
+// Sparse + incremental KVM_GET_DIRTY_LOG + O(1) FICLONE reflink memory writer
+pub fn writeMemorySparse(alloc: std.mem.Allocator, vm_fd: i32, memfd: i32, ram: [*]const u8, ram_size: u64, path: []const u8) !void {
     const is_incremental = g_last_snap_len == path.len and std.mem.eql(u8, g_last_snap_path[0..g_last_snap_len], path);
+    if (!is_incremental and memfd >= 0) {
+        var pbuf: [256]u8 = undefined;
+        const dfd = openZ(try toPathZ(&pbuf, path), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600) catch -1;
+        if (dfd >= 0) {
+            defer posix.close(dfd);
+            if (kvm.ioctlRaw(dfd, FICLONE, @intCast(memfd)) == 0) return;
+        }
+    }
     if (is_incremental) {
         var pbuf: [256]u8 = undefined;
         const fd_opt = openZ(try toPathZ(&pbuf, path), .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0) catch null;
@@ -349,6 +378,7 @@ pub fn prewarmRestoreNow(vm_fd: i32, num_vcpus: u32, ram: [*]u8, ram_size: u64, 
 
     g_snap_slots = hdr_ptr.slots;
     applyVmStateFrom(vm_fd, hdr_ptr);
+    _ = kvm.g_stat_restores.fetchAdd(1, .monotonic);
     const n = @min(num_vcpus, hdr_ptr.num_vcpus);
     for (0..n) |i| {
         const vfd = kvm.g_vcpu_fds[i].load(.acquire);

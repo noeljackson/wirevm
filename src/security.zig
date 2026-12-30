@@ -20,6 +20,15 @@ pub const LandlockRule = struct {
     allow_write: bool,
 };
 
+// Process-wide hardening: non-dumpable, no new privs, Spectre v2 + SSB mitigations
+pub fn applyProcessHardening() void {
+    _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 0, 0, 0, 0);
+    _ = linux.prctl(@intFromEnum(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0);
+    // PR_SET_SPECULATION_CTRL (53): PR_SPEC_STORE_BYPASS (0) & PR_SPEC_INDIRECT_BRANCH (1) -> FORCE_DISABLE (1 << 3)
+    _ = linux.prctl(53, 0, 1 << 3, 0, 0);
+    _ = linux.prctl(53, 1, 1 << 3, 0, 0);
+}
+
 pub fn applyLandlock(rules: []const LandlockRule) bool {
     var attr = LandlockRulesetAttr{ .handled_access_fs = LANDLOCK_ACCESS_FS_READ | LANDLOCK_ACCESS_FS_WRITE };
     const r = linux.syscall3(.landlock_create_ruleset, @intFromPtr(&attr), @sizeOf(LandlockRulesetAttr), 0);
@@ -187,6 +196,42 @@ pub fn applySeccompVcpuThread() bool {
     for (VCPU_ALLOWED_IOCTLS, 0..) |cmd, idx| {
         const rem: u8 = @intCast(VCPU_ALLOWED_IOCTLS.len - 1 - idx);
         prog[n] = .{ .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = rem + 1, .jf = 0, .k = cmd };
+        n += 1;
+    }
+    prog[n] = .{ .code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_KILL_PROCESS };
+    n += 1;
+    prog[n] = .{ .code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_ALLOW };
+    n += 1;
+
+    var fp = SockFprog{ .len = @intCast(n), .filter = &prog };
+    _ = linux.prctl(@intFromEnum(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0);
+    const r = linux.prctl(@intFromEnum(linux.PR.SET_SECCOMP), 2, @intFromPtr(&fp), 0, 0);
+    return linux.E.init(r) == .SUCCESS;
+}
+
+const POLLER_THREAD_SYSCALLS = [_]linux.SYS{
+    .read,           .write,          .writev,         .close,
+    .poll,           .socket,         .connect,        .fcntl,
+    .setsockopt,     .ioctl,          .futex,          .clock_nanosleep,
+    .nanosleep,      .restart_syscall, .sigaltstack,   .rt_sigprocmask,
+    .rt_sigreturn,   .exit,           .exit_group,     .munmap,
+    .madvise,
+};
+
+pub fn applySeccompPollerThread() bool {
+    var prog: [POLLER_THREAD_SYSCALLS.len + 6]SockFilter = undefined;
+    var n: usize = 0;
+    prog[n] = .{ .code = BPF_LD | BPF_W | BPF_ABS, .jt = 0, .jf = 0, .k = 4 };
+    n += 1;
+    prog[n] = .{ .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 1, .jf = 0, .k = AUDIT_ARCH_X86_64 };
+    n += 1;
+    prog[n] = .{ .code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_KILL_PROCESS };
+    n += 1;
+    prog[n] = .{ .code = BPF_LD | BPF_W | BPF_ABS, .jt = 0, .jf = 0, .k = 0 };
+    n += 1;
+    for (POLLER_THREAD_SYSCALLS, 0..) |sys, idx| {
+        const rem: u8 = @intCast(POLLER_THREAD_SYSCALLS.len - 1 - idx);
+        prog[n] = .{ .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = rem + 1, .jf = 0, .k = @intCast(@intFromEnum(sys)) };
         n += 1;
     }
     prog[n] = .{ .code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_KILL_PROCESS };

@@ -23,6 +23,7 @@ const CliConfig = struct {
     max_vcpus: u32 = 1,
     memory_mib: u64 = 256,
     shared_memory: bool = false,
+    memory_file: ?[]const u8 = null,
     prewarm_restore: bool = false,
     zygote_socket: ?[]const u8 = null,
     restore_uffd: bool = false,
@@ -225,6 +226,18 @@ const MmioBus = struct {
             saveSlot(slot, v.mmio, &v.queues);
             slot += 1;
         }
+        if (self.balloon) |b| {
+            saveSlot(slot, b.mmio, &b.queues);
+            slot += 1;
+        }
+        if (self.console) |c| {
+            saveSlot(slot, c.mmio, &c.queues);
+            slot += 1;
+        }
+        if (self.net) |n| {
+            saveSlot(slot, n.mmio, &n.queues);
+            slot += 1;
+        }
     }
 
     fn restoreFromSnapshot(self: *MmioBus, vm_fd: i32, mem: kvm.GuestMem) void {
@@ -242,6 +255,18 @@ const MmioBus = struct {
         }
         if (self.vsock) |*v| {
             loadSlot(slot, &v.mmio, &v.queues);
+            slot += 1;
+        }
+        if (self.balloon) |*b| {
+            loadSlot(slot, &b.mmio, &b.queues);
+            slot += 1;
+        }
+        if (self.console) |*c| {
+            loadSlot(slot, &c.mmio, &c.queues);
+            slot += 1;
+        }
+        if (self.net) |*n| {
+            loadSlot(slot, &n.mmio, &n.queues);
             slot += 1;
         }
     }
@@ -376,6 +401,7 @@ fn vcpuLoop(ctx: VcpuCtx) void {
             break;
         }
         const reason = std.mem.readInt(u32, kvm_run[8..12], .little);
+        _ = kvm.g_stat_vm_exits.fetchAdd(1, .monotonic);
         if (reason == kvm.KVM_EXIT_IO) {
             const dir = kvm_run[32];
             const size = kvm_run[33];
@@ -433,6 +459,7 @@ const PollerCtx = struct {
 };
 
 fn vsockPollerLoop(ctx: PollerCtx) void {
+    _ = sec.applySeccompPollerThread();
     var pfds: [64]posix.pollfd = undefined;
     while (kvm.g_shutdown.load(.acquire) == 0) {
         if (kvm.g_paused.load(.acquire) != 0) {
@@ -521,6 +548,7 @@ pub fn main() !void {
             const spec = args[i + 1];
             cfg.memory_mib = parseKvSizeMib(spec, "size") orelse (std.fmt.parseInt(u64, spec, 10) catch 256);
             cfg.shared_memory = parseKvBool(spec, "shared", false);
+            cfg.memory_file = parseKvStr(spec, "file");
             i += 2;
         } else if (std.mem.eql(u8, flag, "--prewarm-restore")) {
             cfg.prewarm_restore = true;
@@ -662,6 +690,12 @@ pub fn main() !void {
                     try snap.mmapMemoryCow(mp, mem_size);
             }
         }
+        if (cfg.memory_file) |mf| {
+            memfd = try posix.open(mf, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600);
+            try posix.ftruncate(memfd, mem_size);
+            const m = linux.mmap(null, @intCast(mem_size), linux.PROT.READ | linux.PROT.WRITE, .{ .TYPE = .SHARED }, memfd, 0);
+            if (linux.E.init(m) == .SUCCESS) break :blk @ptrFromInt(m);
+        }
         if (cfg.shared_memory) {
             const mfd_r = linux.memfd_create("zig-guest-ram", linux.MFD.CLOEXEC);
             if (linux.E.init(mfd_r) == .SUCCESS) {
@@ -757,6 +791,7 @@ pub fn main() !void {
         entry_gpa = try pvh.loadPvhKernel(guest_mem, cfg.kernel.?, cfg.initramfs, cfg.cmdline);
     }
 
+    sec.applyProcessHardening();
     if (cfg.landlock_enable) {
         if (cfg.vsock) |vs| {
             try cfg.landlock_rules.append(.{ .path = parentDirOf(vs.socket_path), .allow_write = true });
@@ -807,8 +842,12 @@ pub fn main() !void {
             const idup = s.alloc.dupe(u8, id) catch return false;
             const sdup = s.alloc.dupe(u8, ser_str) catch return false;
             const blk = virtio_blk.VirtioBlk.open(s.alloc, .{ .path = pdup, .id = idup, .serial = sdup }, slot, kvm.VIRTIO_MMIO_BASE_IRQ + slot) catch return false;
+            const w0 = blk.workers[0];
+            const w1 = blk.workers[1];
             s.bus.disks.append(blk) catch return false;
             s.bus.spare_disk_slots -= 1;
+            if (std.Thread.spawn(.{ .stack_size = 512 * 1024 }, virtio_blk.blkWorkerLoop, .{w0})) |t| t.detach() else |_| {}
+            if (std.Thread.spawn(.{ .stack_size = 512 * 1024 }, virtio_blk.blkWorkerLoop, .{w1})) |t| t.detach() else |_| {}
             return true;
         }
         fn resizeBalloon(ptr: *anyopaque, mib: u64) bool {
@@ -834,6 +873,7 @@ pub fn main() !void {
         .alloc = std.heap.page_allocator,
         .listen_fd = api_listen_fd,
         .vm_fd = vm_fd,
+        .memfd = memfd,
         .num_vcpus = num_vcpus,
         .max_vcpus = max_vcpus,
         .guest_mem = guest_mem,
@@ -899,6 +939,9 @@ pub fn main() !void {
     });
 
     for (threads.items) |th| th.join();
+    for (bus.disks.items) |d| {
+        if (!d.readonly) _ = linux.fdatasync(d.fd);
+    }
     ser.flush();
 }
 

@@ -40,6 +40,11 @@ pub const KVM_GET_XSAVE: u32 = 0x9000aea4;
 pub const KVM_SET_XSAVE: u32 = 0x5000aea5;
 pub const KVM_GET_XCRS: u32 = 0x8188aea6;
 pub const KVM_SET_XCRS: u32 = 0x4188aea7;
+pub const KVM_GET_CPUID2: u32 = 0xc008ae91;
+pub const KVM_GET_DEBUGREGS: u32 = 0x8080aea1;
+pub const KVM_SET_DEBUGREGS: u32 = 0x4080aea2;
+pub const KVM_GET_TSC_KHZ: u32 = 0xaea3;
+pub const KVM_SET_TSC_KHZ: u32 = 0xaea2;
 
 pub const KVM_MEM_LOG_DIRTY_PAGES: u32 = 1 << 0;
 pub const KVM_IOEVENTFD_FLAG_DATAMATCH: u32 = 1 << 0;
@@ -277,6 +282,7 @@ pub const GuestMem = struct {
     size: u64,
 
     pub inline fn gpaToOff(self: GuestMem, gpa: u64, len: u64) ?u64 {
+        @setRuntimeSafety(true);
         if (len > self.size) return null;
         if (gpa > std.math.maxInt(u64) - len) return null;
         if (gpa >= PCI_MMIO_HOLE_START and gpa < PCI_MMIO_HOLE_END) return null;
@@ -324,7 +330,21 @@ pub var g_num_vcpus = std.atomic.Value(u32).init(1);
 pub var g_desired_vcpus = std.atomic.Value(u32).init(1);
 pub var g_max_vcpus = std.atomic.Value(u32).init(1);
 
+// Lock-free VMM telemetry counters exposed via GET /api/v1/vm.counters
+pub var g_stat_vm_exits = std.atomic.Value(u64).init(0);
+pub var g_stat_blk_reads = std.atomic.Value(u64).init(0);
+pub var g_stat_blk_writes = std.atomic.Value(u64).init(0);
+pub var g_stat_blk_read_bytes = std.atomic.Value(u64).init(0);
+pub var g_stat_blk_write_bytes = std.atomic.Value(u64).init(0);
+pub var g_stat_vsock_tx_bytes = std.atomic.Value(u64).init(0);
+pub var g_stat_vsock_rx_bytes = std.atomic.Value(u64).init(0);
+pub var g_stat_restores = std.atomic.Value(u64).init(0);
+
 fn sigusr1Handler(_: i32) callconv(.C) void {}
+
+fn sigtermHandler(_: i32) callconv(.C) void {
+    requestShutdown();
+}
 
 pub fn vcpuSignalsInit(boot_vcpus: u32, max_vcpus: u32) void {
     g_shutdown.store(0, .release);
@@ -342,6 +362,14 @@ pub fn vcpuSignalsInit(boot_vcpus: u32, max_vcpus: u32) void {
         .flags = 0, // No SA_RESTART so KVM_RUN returns EINTR
     };
     _ = linux.sigaction(linux.SIG.USR1, &sa, null);
+
+    var sa_term: linux.Sigaction = .{
+        .handler = .{ .handler = sigtermHandler },
+        .mask = linux.empty_sigset,
+        .flags = 0,
+    };
+    _ = linux.sigaction(linux.SIG.TERM, &sa_term, null);
+    _ = linux.sigaction(linux.SIG.INT, &sa_term, null);
 }
 
 pub fn vcpuRegisterSelf(vcpu_id: u32, vcpu_fd: i32) void {

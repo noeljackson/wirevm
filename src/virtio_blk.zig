@@ -91,8 +91,15 @@ pub const VirtioBlk = struct {
         const w1 = try alloc.create(BlkQueueWorker);
         w1.* = .{ .qcow2_img = qimg };
 
-        // Optional PROT_READ mmap for zero-syscall reads on raw images
-        if (qimg == null and disk_size > 0 and disk_size <= 256 * 1024 * 1024) {
+        // Use PROT_READ mmap on tmpfs (/dev/shm) for 6+ GB/s zero-syscall reads;
+        // on real NVMe/ext4/XFS disks, route reads through pipelined io_uring READV instead of mmap page faults.
+        var is_tmpfs = false;
+        var sfs_buf: [128]u8 align(8) = .{0} ** 128;
+        if (linux.E.init(linux.syscall2(.fstatfs, @intCast(fd), @intFromPtr(&sfs_buf))) == .SUCCESS) {
+            const f_type = std.mem.readInt(u64, sfs_buf[0..8], .little);
+            is_tmpfs = (f_type == 0x01021994); // TMPFS_MAGIC
+        }
+        if (is_tmpfs and qimg == null and disk_size > 0 and disk_size <= 256 * 1024 * 1024) {
             const m = linux.mmap(null, @intCast(disk_size), linux.PROT.READ, .{ .TYPE = .SHARED }, fd, 0);
             if (linux.E.init(m) == .SUCCESS) {
                 const ptr: [*]align(4096) const u8 = @ptrFromInt(m);
@@ -215,10 +222,11 @@ pub const VirtioBlk = struct {
     }
 };
 
-const PendingWrite = struct {
-    iovs: [256]posix.iovec_const = undefined,
+const PendingIo = struct {
+    iovs: [256]posix.iovec = undefined,
     status_ptr: *u8 = undefined,
     head: u16 = 0,
+    used_len: u32 = 1,
 };
 
 fn doReadDirect(w: *BlkQueueWorker, iovs: []const posix.iovec, file_off: u64) bool {
@@ -242,7 +250,7 @@ pub fn blkWorkerLoop(w: *BlkQueueWorker) void {
         std.time.sleep(2 * std.time.ns_per_ms);
     }
 
-    // Set up native Zig IoUring for pipelined async writes (with registered fixed file!)
+    // Set up native Zig IoUring for pipelined async READV (NVMe) & WRITEV (with registered fixed file!)
     var ring_opt: ?linux.IoUring = if (w.qcow2_img == null) blk: {
         var r = linux.IoUring.init(128, 0) catch break :blk null;
         const fds = [_]posix.fd_t{w.disk_fd};
@@ -254,7 +262,7 @@ pub fn blkWorkerLoop(w: *BlkQueueWorker) void {
     // Enforce minimal per-thread Seccomp-BPF filter for blk worker
     _ = sec.applySeccompBlkThread();
 
-    var pending: [64]PendingWrite = undefined;
+    var pending: [64]PendingIo = undefined;
     var pending_count: usize = 0;
 
     var pfd = [_]posix.pollfd{.{ .fd = w.kick_fd, .events = posix.POLL.IN, .revents = 0 }};
@@ -267,14 +275,21 @@ pub fn blkWorkerLoop(w: *BlkQueueWorker) void {
 
         const mem = w.mem;
         const qsize = w.qsize;
+        if (qsize == 0 or (w.desc_gpa & 15) != 0 or (w.avail_gpa & 1) != 0 or (w.used_gpa & 3) != 0) {
+            std.time.sleep(5 * std.time.ns_per_ms);
+            continue;
+        }
         var next_avail = w.next_avail.load(.acquire);
         var next_used = w.next_used.load(.acquire);
 
-        const avail_idx_off = mem.gpaToOff(w.avail_gpa + 2, 2) orelse break;
+        const avail_idx_gpa = std.math.add(u64, w.avail_gpa, 2) catch continue;
+        const used_idx_gpa = std.math.add(u64, w.used_gpa, 2) catch continue;
+        const avail_idx_off = mem.gpaToOff(avail_idx_gpa, 2) orelse break;
         const avail_idx_ptr: *const u16 = @ptrCast(@alignCast(mem.base + avail_idx_off));
-        const used_idx_off = mem.gpaToOff(w.used_gpa + 2, 2) orelse break;
+        const used_idx_off = mem.gpaToOff(used_idx_gpa, 2) orelse break;
         const used_idx_ptr: *u16 = @ptrCast(@alignCast(mem.base + used_idx_off));
-        const avail_ev_off = mem.gpaToOff(w.used_gpa + 4 + @as(u64, qsize) * 8, 2);
+        const avail_ev_gpa = std.math.add(u64, w.used_gpa, 4 + @as(u64, qsize) * 8) catch 0;
+        const avail_ev_off = if (avail_ev_gpa != 0) mem.gpaToOff(avail_ev_gpa, 2) else null;
 
         var did_any = false;
         while (true) {
@@ -293,7 +308,7 @@ pub fn blkWorkerLoop(w: *BlkQueueWorker) void {
                                 const slot = next_used % qsize;
                                 if (mem.gpaToOff(w.used_gpa + 4 + @as(u64, slot) * 8, 8)) |uoff| {
                                     @as(*u32, @ptrCast(@alignCast(mem.base + uoff))).* = pending[idx].head;
-                                    @as(*u32, @ptrCast(@alignCast(mem.base + uoff + 4))).* = 1;
+                                    @as(*u32, @ptrCast(@alignCast(mem.base + uoff + 4))).* = if (cqe.res >= 0) pending[idx].used_len else 1;
                                 }
                                 next_used +%= 1;
                             }
@@ -316,7 +331,8 @@ pub fn blkWorkerLoop(w: *BlkQueueWorker) void {
             next_avail +%= 1;
 
             if (head >= qsize) continue;
-            const h_off = mem.gpaToOff(w.desc_gpa + @as(u64, head) * 16, 16) orelse continue;
+            const h_gpa = std.math.add(u64, w.desc_gpa, @as(u64, head) * 16) catch continue;
+            const h_off = mem.gpaToOff(h_gpa, 16) orelse continue;
             const h_desc: *const virtio.VirtDesc = @ptrCast(@alignCast(mem.base + h_off));
 
             // Support both direct and INDIRECT_DESC chains
@@ -325,7 +341,7 @@ pub fn blkWorkerLoop(w: *BlkQueueWorker) void {
             var cur_idx: u16 = head;
             var cur_desc = h_desc.*;
             if ((cur_desc.flags & virtio.VRING_DESC_F_INDIRECT) != 0) {
-                if (cur_desc.len < 32 or (cur_desc.len & 15) != 0) continue;
+                if (cur_desc.len < 32 or (cur_desc.len & 15) != 0 or (cur_desc.addr & 15) != 0) continue;
                 tbl_gpa = cur_desc.addr;
                 tbl_len = cur_desc.len / 16;
                 cur_idx = 0;
@@ -337,6 +353,7 @@ pub fn blkWorkerLoop(w: *BlkQueueWorker) void {
             const hdr_slice = mem.slice(cur_desc.addr, 16) orelse continue;
             const req_type = std.mem.readInt(u32, hdr_slice[0..4], .little);
             const sector = std.mem.readInt(u64, hdr_slice[8..16], .little);
+            const byte_off_opt = std.math.mul(u64, sector, 512) catch null;
 
             var data_descs: [256]virtio.VirtDesc = undefined;
             var n_data: usize = 0;
@@ -344,7 +361,8 @@ pub fn blkWorkerLoop(w: *BlkQueueWorker) void {
             var steps: u32 = 0;
             while ((cur_desc.flags & virtio.VRING_DESC_F_NEXT) != 0 and steps < 258) : (steps += 1) {
                 if (cur_desc.next >= tbl_len) break;
-                const doff = mem.gpaToOff(tbl_gpa + @as(u64, cur_desc.next) * 16, 16) orelse break;
+                const d_gpa = std.math.add(u64, tbl_gpa, @as(u64, cur_desc.next) * 16) catch break;
+                const doff = mem.gpaToOff(d_gpa, 16) orelse break;
                 cur_desc = @as(*const virtio.VirtDesc, @ptrCast(@alignCast(mem.base + doff))).*;
                 if ((cur_desc.flags & virtio.VRING_DESC_F_NEXT) == 0) {
                     status_desc = cur_desc;
@@ -364,8 +382,10 @@ pub fn blkWorkerLoop(w: *BlkQueueWorker) void {
             var deferred_write = false;
 
             if (req_type == VIRTIO_BLK_T_IN) {
-                if (w.qcow2_img) |qimg| {
-                    var off_q = sector * 512;
+                if (byte_off_opt == null) {
+                    status = VIRTIO_BLK_S_IOERR;
+                } else if (w.qcow2_img) |qimg| {
+                    var off_q = byte_off_opt.?;
                     var total_len: u32 = 0;
                     var ok = true;
                     for (data_descs[0..n_data]) |d| {
@@ -376,6 +396,39 @@ pub fn blkWorkerLoop(w: *BlkQueueWorker) void {
                         total_len += d.len;
                     }
                     if (!ok) status = VIRTIO_BLK_S_IOERR else used_len += total_len;
+                } else if (w.mmap_ptr == null and ring_opt != null and pending_count < 64) {
+                    // Real NVMe/disk: pipeline async IORING_OP_READV
+                    const pw = &pending[pending_count];
+                    var niov: usize = 0;
+                    var total_len: u32 = 0;
+                    var ok = true;
+                    for (data_descs[0..n_data]) |d| {
+                        if (d.len == 0) continue;
+                        const s = mem.slice(d.addr, d.len) orelse { ok = false; break; };
+                        if (niov > 0 and pw.iovs[niov - 1].base + pw.iovs[niov - 1].len == s.ptr) {
+                            pw.iovs[niov - 1].len += s.len;
+                        } else {
+                            pw.iovs[niov] = .{ .base = s.ptr, .len = s.len };
+                            niov += 1;
+                        }
+                        total_len += d.len;
+                    }
+                    if (ok and niov > 0) {
+                        if (ring_opt.?.read(pending_count, 0, .{ .iovecs = pw.iovs[0..niov] }, byte_off_opt.?)) |sqe| {
+                            sqe.flags |= linux.IOSQE_FIXED_FILE;
+                            pw.status_ptr = status_ptr;
+                            pw.head = head;
+                            pw.used_len = 1 + total_len;
+                            pending_count += 1;
+                            deferred_write = true;
+                            _ = kvm.g_stat_blk_reads.fetchAdd(1, .monotonic);
+                            _ = kvm.g_stat_blk_read_bytes.fetchAdd(total_len, .monotonic);
+                        } else |_| {
+                            status = VIRTIO_BLK_S_IOERR;
+                        }
+                    } else if (!ok) {
+                        status = VIRTIO_BLK_S_IOERR;
+                    }
                 } else {
                     var iovs: [256]posix.iovec = undefined;
                     var niov: usize = 0;
@@ -395,17 +448,19 @@ pub fn blkWorkerLoop(w: *BlkQueueWorker) void {
                         }
                         total_len += d.len;
                     }
-                    if (!ok or (niov > 0 and !doReadDirect(w, iovs[0..niov], sector * 512))) {
+                    if (!ok or (niov > 0 and !doReadDirect(w, iovs[0..niov], byte_off_opt.?))) {
                         status = VIRTIO_BLK_S_IOERR;
                     } else {
                         used_len += total_len;
+                        _ = kvm.g_stat_blk_reads.fetchAdd(1, .monotonic);
+                        _ = kvm.g_stat_blk_read_bytes.fetchAdd(total_len, .monotonic);
                     }
                 }
             } else if (req_type == VIRTIO_BLK_T_OUT) {
-                if (w.readonly) {
+                if (w.readonly or byte_off_opt == null) {
                     status = VIRTIO_BLK_S_IOERR;
                 } else if (w.qcow2_img) |qimg| {
-                    var off_q = sector * 512;
+                    var off_q = byte_off_opt.?;
                     var ok = true;
                     for (data_descs[0..n_data]) |d| {
                         if (d.len == 0) continue;
@@ -419,6 +474,7 @@ pub fn blkWorkerLoop(w: *BlkQueueWorker) void {
                         if (pending_count < 64) {
                             const pw = &pending[pending_count];
                             var niov: usize = 0;
+                            var total_len: u32 = 0;
                             var ok = true;
                             for (data_descs[0..n_data]) |d| {
                                 if (d.len == 0) continue;
@@ -432,14 +488,19 @@ pub fn blkWorkerLoop(w: *BlkQueueWorker) void {
                                     pw.iovs[niov] = .{ .base = s.ptr, .len = s.len };
                                     niov += 1;
                                 }
+                                total_len += d.len;
                             }
                             if (ok and niov > 0) {
-                                if (ring.writev(pending_count, 0, pw.iovs[0..niov], sector * 512)) |sqe| {
+                                const iovs_c: []const posix.iovec_const = @ptrCast(pw.iovs[0..niov]);
+                                if (ring.writev(pending_count, 0, iovs_c, byte_off_opt.?)) |sqe| {
                                     sqe.flags |= linux.IOSQE_FIXED_FILE;
                                     pw.status_ptr = status_ptr;
                                     pw.head = head;
+                                    pw.used_len = 1;
                                     pending_count += 1;
                                     deferred_write = true;
+                                    _ = kvm.g_stat_blk_writes.fetchAdd(1, .monotonic);
+                                    _ = kvm.g_stat_blk_write_bytes.fetchAdd(total_len, .monotonic);
                                 } else |_| {}
                             }
                         }
@@ -457,7 +518,7 @@ pub fn blkWorkerLoop(w: *BlkQueueWorker) void {
                             iovs[niov] = .{ .base = s.ptr, .len = s.len };
                             niov += 1;
                         }
-                        if (!ok or (niov > 0 and linux.E.init(linux.pwritev(w.disk_fd, &iovs, @intCast(niov), @intCast(sector * 512))) != .SUCCESS)) {
+                        if (!ok or (niov > 0 and linux.E.init(linux.pwritev(w.disk_fd, &iovs, @intCast(niov), @intCast(byte_off_opt.?))) != .SUCCESS)) {
                             status = VIRTIO_BLK_S_IOERR;
                         }
                     }
@@ -476,7 +537,7 @@ pub fn blkWorkerLoop(w: *BlkQueueWorker) void {
                                 const slot = next_used % qsize;
                                 if (mem.gpaToOff(w.used_gpa + 4 + @as(u64, slot) * 8, 8)) |uoff| {
                                     @as(*u32, @ptrCast(@alignCast(mem.base + uoff))).* = pending[idx].head;
-                                    @as(*u32, @ptrCast(@alignCast(mem.base + uoff + 4))).* = 1;
+                                    @as(*u32, @ptrCast(@alignCast(mem.base + uoff + 4))).* = if (cqe.res >= 0) pending[idx].used_len else 1;
                                 }
                                 next_used +%= 1;
                             }

@@ -271,6 +271,7 @@ pub const VirtioVsock = struct {
                         }
                     }
                     conn.fwd_cnt +%= sent;
+                    _ = kvm.g_stat_vsock_tx_bytes.fetchAdd(sent, .monotonic);
                     if (conn.fwd_cnt -% conn.last_credit_sent >= VSOCK_BUF_ALLOC / 4) {
                         conn.last_credit_sent = conn.fwd_cnt;
                         _ = self.sendRxPacket(vm_fd, mem, .{
@@ -338,6 +339,7 @@ pub const VirtioVsock = struct {
                 else => 0,
             };
             if (n > 0) {
+                _ = kvm.g_stat_vsock_rx_bytes.fetchAdd(n, .monotonic);
                 _ = self.sendRxPacket(vm_fd, mem, .{
                     .src_cid = VSOCK_HOST_CID,
                     .dst_cid = self.cid,

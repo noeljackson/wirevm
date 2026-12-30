@@ -77,38 +77,46 @@ pub const VirtQueue = struct {
 
     pub inline fn readDesc(self: VirtQueue, mem: kvm.GuestMem, idx: u16) ?VirtDesc {
         if (!self.ready or self.size == 0 or idx >= self.size) return null;
-        const off = mem.gpaToOff(self.desc_gpa + @as(u64, idx) * 16, 16) orelse return null;
+        const gpa = std.math.add(u64, self.desc_gpa, @as(u64, idx) * 16) catch return null;
+        if ((gpa & 15) != 0) return null;
+        const off = mem.gpaToOff(gpa, 16) orelse return null;
         const p: *const VirtDesc = @ptrCast(@alignCast(mem.base + off));
         return p.*;
     }
 
     pub inline fn popAvail(self: *VirtQueue, mem: kvm.GuestMem) ?u16 {
-        if (!self.ready or self.size == 0) return null;
-        const idx_off = mem.gpaToOff(self.avail_gpa + 2, 2) orelse return null;
+        if (!self.ready or self.size == 0 or (self.avail_gpa & 1) != 0) return null;
+        const idx_gpa = std.math.add(u64, self.avail_gpa, 2) catch return null;
+        const idx_off = mem.gpaToOff(idx_gpa, 2) orelse return null;
         const avail_idx = @atomicLoad(u16, @as(*const u16, @ptrCast(@alignCast(mem.base + idx_off))), .acquire);
         if (avail_idx == self.next_avail) return null;
         const ring_slot = self.next_avail % self.size;
-        const ent_off = mem.gpaToOff(self.avail_gpa + 4 + @as(u64, ring_slot) * 2, 2) orelse return null;
+        const ent_gpa = std.math.add(u64, self.avail_gpa, 4 + @as(u64, ring_slot) * 2) catch return null;
+        const ent_off = mem.gpaToOff(ent_gpa, 2) orelse return null;
         const head = @atomicLoad(u16, @as(*const u16, @ptrCast(@alignCast(mem.base + ent_off))), .acquire);
         self.next_avail +%= 1;
         return head;
     }
 
     pub inline fn setAvailEvent(self: VirtQueue, mem: kvm.GuestMem, val: u16) void {
-        const off = mem.gpaToOff(self.used_gpa + 4 + @as(u64, self.size) * 8, 2) orelse return;
+        if ((self.used_gpa & 1) != 0) return;
+        const gpa = std.math.add(u64, self.used_gpa, 4 + @as(u64, self.size) * 8) catch return;
+        const off = mem.gpaToOff(gpa, 2) orelse return;
         @atomicStore(u16, @as(*u16, @ptrCast(@alignCast(mem.base + off))), val, .release);
     }
 
     pub inline fn pushUsed(self: *VirtQueue, mem: kvm.GuestMem, head: u16, len: u32) void {
-        if (!self.ready or self.size == 0) return;
+        if (!self.ready or self.size == 0 or (self.used_gpa & 3) != 0) return;
         const slot = self.next_used % self.size;
-        const ent_off = mem.gpaToOff(self.used_gpa + 4 + @as(u64, slot) * 8, 8) orelse return;
+        const ent_gpa = std.math.add(u64, self.used_gpa, 4 + @as(u64, slot) * 8) catch return;
+        const ent_off = mem.gpaToOff(ent_gpa, 8) orelse return;
         const p_id: *u32 = @ptrCast(@alignCast(mem.base + ent_off));
         const p_len: *u32 = @ptrCast(@alignCast(mem.base + ent_off + 4));
         p_id.* = head;
         p_len.* = len;
         self.next_used +%= 1;
-        const idx_off = mem.gpaToOff(self.used_gpa + 2, 2) orelse return;
+        const idx_gpa = std.math.add(u64, self.used_gpa, 2) catch return;
+        const idx_off = mem.gpaToOff(idx_gpa, 2) orelse return;
         @atomicStore(u16, @as(*u16, @ptrCast(@alignCast(mem.base + idx_off))), self.next_used, .release);
     }
 };
