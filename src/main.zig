@@ -570,7 +570,7 @@ const PollerCtx = struct {
 
 fn vsockPollerLoop(ctx: PollerCtx) void {
     _ = sec.applySeccompPollerThread();
-    var pfds: [64]posix.pollfd = undefined;
+    var pfds: [256]posix.pollfd = undefined;
     while (kvm.g_shutdown.load(.acquire) == 0) {
         if (kvm.g_paused.load(.acquire) != 0) {
             std.time.sleep(5 * std.time.ns_per_ms);
@@ -579,28 +579,28 @@ fn vsockPollerLoop(ctx: PollerCtx) void {
         var nfds: usize = 0;
         ctx.mmio_mu.lock();
         if (ctx.mmio.vsock) |*vs| {
-            if (vs.listen_fd >= 0 and nfds < 64) {
+            if (vs.listen_fd >= 0 and nfds < 256) {
                 pfds[nfds] = .{ .fd = vs.listen_fd, .events = posix.POLL.IN, .revents = 0 };
                 nfds += 1;
             }
-            if (vs.rx_kick_fd >= 0 and nfds < 64) {
+            if (vs.rx_kick_fd >= 0 and nfds < 256) {
                 pfds[nfds] = .{ .fd = vs.rx_kick_fd, .events = posix.POLL.IN, .revents = 0 };
                 nfds += 1;
             }
-            if (vs.tx_kick_fd >= 0 and nfds < 64) {
+            if (vs.tx_kick_fd >= 0 and nfds < 256) {
                 pfds[nfds] = .{ .fd = vs.tx_kick_fd, .events = posix.POLL.IN, .revents = 0 };
                 nfds += 1;
             }
             const rx_ready = vs.queues[0].peekAvail(ctx.guest_mem) != null;
             for (vs.conns.items) |c| {
-                if (c.fd >= 0 and !c.pending_host_ok and rx_ready and c.peerCredit() > 0 and nfds < 64) {
+                if (c.fd >= 0 and !c.pending_host_ok and rx_ready and c.peerCredit() > 0 and nfds < 256) {
                     pfds[nfds] = .{ .fd = c.fd, .events = posix.POLL.IN, .revents = 0 };
                     nfds += 1;
                 }
             }
         }
         if (ctx.mmio.net) |n| {
-            if (n.vhost_fd < 0 and n.tap_fd >= 0 and nfds < 64) {
+            if (n.vhost_fd < 0 and n.tap_fd >= 0 and nfds < 256) {
                 pfds[nfds] = .{ .fd = n.tap_fd, .events = posix.POLL.IN, .revents = 0 };
                 nfds += 1;
             }

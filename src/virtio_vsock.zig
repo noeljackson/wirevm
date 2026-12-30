@@ -422,7 +422,7 @@ pub const VirtioVsock = struct {
                             posix.close(cfd);
                             continue;
                         };
-                        _ = self.sendRxPacket(vm_fd, mem, .{
+                        if (!self.sendRxPacket(vm_fd, mem, .{
                             .src_cid = VSOCK_HOST_CID,
                             .dst_cid = self.cid,
                             .src_port = hport,
@@ -433,7 +433,10 @@ pub const VirtioVsock = struct {
                             .flags = 0,
                             .buf_alloc = VSOCK_BUF_ALLOC,
                             .fwd_cnt = 0,
-                        }, &.{});
+                        }, &.{})) {
+                            _ = self.conns.pop();
+                            posix.close(cfd);
+                        }
                         continue;
                     } else |_| {}
                 }
