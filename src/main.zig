@@ -445,7 +445,7 @@ const VcpuCtx = struct {
     vm_fd: i32,
     vcpu_id: u32,
     num_vcpus: u32,
-    entry_gpa: u64,
+    boot_target: pvh.BootTarget,
     is_restore: bool,
     prewarm_restore: bool,
     mmap_size: usize,
@@ -475,7 +475,7 @@ fn vcpuLoop(ctx: VcpuCtx) void {
     } else if (ctx.is_restore) {
         snap.applyVcpuState(vcpu_fd, ctx.vcpu_id);
     } else if (ctx.vcpu_id == 0) {
-        pvh.configurePvhBsp(vcpu_fd, ctx.entry_gpa) catch {
+        pvh.configurePvhBsp(vcpu_fd, ctx.boot_target) catch {
             kvm.requestShutdown();
             return;
         };
@@ -928,7 +928,7 @@ pub fn main() !void {
         api_listen_fd = try api.unixListen(ap);
     }
 
-    var entry_gpa: u64 = 0;
+    var boot_target: pvh.BootTarget = .{ .entry_gpa = 0 };
     var is_restore = false;
     var num_vcpus = cfg.vcpus;
     var max_vcpus = @max(cfg.vcpus, cfg.max_vcpus);
@@ -951,7 +951,7 @@ pub fn main() !void {
         bus.restoreFromSnapshot(vm_fd, guest_mem);
     } else {
         try acpi.writeAcpiTables(guest_mem, num_vcpus, max_vcpus, bus.totalSlots());
-        entry_gpa = try pvh.loadPvhKernel(guest_mem, cfg.kernel.?, cfg.initramfs, cfg.cmdline);
+        boot_target = try pvh.loadPvhKernel(guest_mem, cfg.kernel.?, cfg.initramfs, cfg.cmdline);
     }
 
     const config_json = try buildConfigJson(alloc, &cfg);
@@ -1077,7 +1077,7 @@ pub fn main() !void {
             .vm_fd = vm_fd,
             .vcpu_id = @intCast(id),
             .num_vcpus = max_vcpus,
-            .entry_gpa = entry_gpa,
+            .boot_target = boot_target,
             .is_restore = is_restore,
             .prewarm_restore = cfg.prewarm_restore,
             .mmap_size = mmap_size,
@@ -1094,7 +1094,7 @@ pub fn main() !void {
         .vm_fd = vm_fd,
         .vcpu_id = 0,
         .num_vcpus = max_vcpus,
-        .entry_gpa = entry_gpa,
+        .boot_target = boot_target,
         .is_restore = is_restore,
         .prewarm_restore = cfg.prewarm_restore,
         .mmap_size = mmap_size,
@@ -1168,7 +1168,7 @@ fn runBareVmmMode(api_sock: []const u8, seccomp_enable: bool) !void {
         kvm_fd: i32,
         vm_fd: i32,
         mmap_size: usize,
-        entry_gpa: u64 = 0,
+        boot_target: pvh.BootTarget = .{ .entry_gpa = 0 },
         serial_mu: *std.Thread.Mutex,
         ser: *serial.Serial16550,
         mmio_mu: *std.Thread.Mutex,
@@ -1228,7 +1228,7 @@ fn runBareVmmMode(api_sock: []const u8, seccomp_enable: bool) !void {
                 }, slot, kvm.VIRTIO_MMIO_BASE_IRQ + slot);
             }
             acpi.writeAcpiTables(gm, num_vcpus, max_vcpus, s.bus.totalSlots()) catch return false;
-            s.entry_gpa = pvh.loadPvhKernel(gm, kpath, pay.initramfs, cmdline) catch return false;
+            s.boot_target = pvh.loadPvhKernel(gm, kpath, pay.initramfs, cmdline) catch return false;
 
             if (doc.landlock_enable orelse false) {
                 var rules = std.ArrayList(sec.LandlockRule).init(s.alloc);
@@ -1271,7 +1271,7 @@ fn runBareVmmMode(api_sock: []const u8, seccomp_enable: bool) !void {
                     .vm_fd = s.vm_fd,
                     .vcpu_id = @intCast(id),
                     .num_vcpus = s.api_ctx.max_vcpus,
-                    .entry_gpa = s.entry_gpa,
+                    .boot_target = s.boot_target,
                     .is_restore = is_restore,
                     .prewarm_restore = false,
                     .mmap_size = s.mmap_size,

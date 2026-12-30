@@ -74,18 +74,110 @@ fn readExactAt(file: std.fs.File, offset: u64, dst: []u8) !void {
     }
 }
 
+pub const BootTarget = struct {
+    entry_gpa: u64,
+    is_bzimage: bool = false,
+};
+
+const BZIMAGE_LOAD_GPA: u64 = 0x100000;
+
+fn loadBzImageKernel(
+    mem: kvm.GuestMem,
+    file: std.fs.File,
+    file_size: u64,
+    hdr_buf: *const [0x400]u8,
+    initramfs_path: ?[]const u8,
+    cmdline: []const u8,
+) !BootTarget {
+    var setup_sects: u64 = hdr_buf[0x1f1];
+    if (setup_sects == 0) setup_sects = 4;
+    const payload_offset: u64 = (setup_sects + 1) * 512;
+    if (payload_offset >= file_size) return error.InvalidElf;
+    const payload_size: u64 = file_size - payload_offset;
+
+    const kernel_dst = mem.slice(BZIMAGE_LOAD_GPA, payload_size) orelse return error.OutOfMemory;
+    try readExactAt(file, payload_offset, kernel_dst);
+
+    var init_size: u64 = std.mem.readInt(u32, hdr_buf[0x260..][0..4], .little);
+    if (init_size == 0) init_size = payload_size * 4;
+    var initrd_addr_max: u64 = std.mem.readInt(u32, hdr_buf[0x22c..][0..4], .little);
+    if (initrd_addr_max == 0) initrd_addr_max = 0x37ff_ffff;
+
+    // Zero 4 KiB Linux boot_params at HVM_START_INFO_GPA (0x7000)
+    try mem.zeroRange(HVM_START_INFO_GPA, 4096);
+    const jump_len: usize = hdr_buf[0x201];
+    const hdr_end: usize = @min(0x290, @max(0x268, 0x202 + jump_len));
+    try mem.writeBytes(HVM_START_INFO_GPA + 0x1f1, hdr_buf[0x1f1..hdr_end]);
+
+    // ACPI RSDP pointer, loader type, loadflags (LOADED_HIGH | CAN_USE_HEAP), heap_end_ptr, cmdline
+    try mem.writeInt(u64, HVM_START_INFO_GPA + 0x070, acpi.ACPI_RSDP_GPA);
+    try mem.writeInt(u8, HVM_START_INFO_GPA + 0x210, 0xff);
+    try mem.writeInt(u8, HVM_START_INFO_GPA + 0x211, 0x81);
+    try mem.writeInt(u16, HVM_START_INFO_GPA + 0x224, 0xfe00);
+    try mem.writeInt(u32, HVM_START_INFO_GPA + 0x228, @intCast(CMDLINE_GPA));
+
+    try mem.writeBytes(CMDLINE_GPA, cmdline);
+    try mem.writeInt(u8, CMDLINE_GPA + cmdline.len, 0);
+
+    const low_end = @min(mem.size, kvm.PCI_MMIO_HOLE_START);
+    if (initramfs_path) |ipath| {
+        const ifile = try std.fs.cwd().openFile(ipath, .{});
+        defer ifile.close();
+        const initrd_size = (try ifile.stat()).size;
+        const top = @min(low_end, initrd_addr_max + 1);
+        if (initrd_size >= top) return error.OutOfMemory;
+        const initrd_gpa = (top - initrd_size) & ~@as(u64, 0xfff);
+        if (initrd_gpa < BZIMAGE_LOAD_GPA + @max(payload_size, init_size)) return error.OutOfMemory;
+        const dst = mem.slice(initrd_gpa, initrd_size) orelse return error.OutOfMemory;
+        try readExactAt(ifile, 0, dst);
+        try mem.writeInt(u32, HVM_START_INFO_GPA + 0x218, @intCast(initrd_gpa));
+        try mem.writeInt(u32, HVM_START_INFO_GPA + 0x21c, @intCast(initrd_size));
+    }
+
+    // Packed 20-byte Linux boot_e820_entry table at boot_params + 0x2d0
+    var e820_off: u64 = HVM_START_INFO_GPA + 0x2d0;
+    var n_entries: u8 = 0;
+    const writeE820 = struct {
+        fn w(m: kvm.GuestMem, off: *u64, cnt: *u8, addr: u64, size: u64, etype: u32) !void {
+            try m.writeInt(u64, off.*, addr);
+            try m.writeInt(u64, off.* + 8, size);
+            try m.writeInt(u32, off.* + 16, etype);
+            off.* += 20;
+            cnt.* += 1;
+        }
+    }.w;
+    try writeE820(mem, &e820_off, &n_entries, 0, 0x9fc00, 1);
+    try writeE820(mem, &e820_off, &n_entries, 0x9fc00, 0x60400, 2);
+    try writeE820(mem, &e820_off, &n_entries, 0x100000, low_end - 0x100000, 1);
+    if (mem.size > kvm.PCI_MMIO_HOLE_START) {
+        try writeE820(mem, &e820_off, &n_entries, kvm.PCI_MMIO_HOLE_END, mem.size - kvm.PCI_MMIO_HOLE_START, 1);
+    }
+    try mem.writeInt(u8, HVM_START_INFO_GPA + 0x1e8, n_entries);
+
+    return .{ .entry_gpa = BZIMAGE_LOAD_GPA, .is_bzimage = true };
+}
+
 pub fn loadPvhKernel(
     mem: kvm.GuestMem,
     kernel_path: []const u8,
     initramfs_path: ?[]const u8,
     cmdline: []const u8,
-) !u64 {
+) !BootTarget {
     const file = try std.fs.cwd().openFile(kernel_path, .{});
     defer file.close();
+    const file_size = (try file.stat()).size;
 
     var ehdr: Elf64Ehdr = undefined;
     try readExactAt(file, 0, std.mem.asBytes(&ehdr));
     if (!std.mem.eql(u8, ehdr.e_ident[0..4], "\x7fELF") or ehdr.e_ident[4] != 2) {
+        if (file_size >= 0x400) {
+            var hdr_buf: [0x400]u8 = undefined;
+            try readExactAt(file, 0, &hdr_buf);
+            const boot_flag = std.mem.readInt(u16, hdr_buf[0x1fe..][0..2], .little);
+            if (boot_flag == 0xAA55 and std.mem.eql(u8, hdr_buf[0x202..][0..4], "HdrS")) {
+                return loadBzImageKernel(mem, file, file_size, &hdr_buf, initramfs_path, cmdline);
+            }
+        }
         return error.InvalidElf;
     }
 
@@ -185,10 +277,10 @@ pub fn loadPvhKernel(
         .reserved = 0,
     };
     try mem.writeBytes(HVM_START_INFO_GPA, std.mem.asBytes(&start_info));
-    return entry_gpa;
+    return .{ .entry_gpa = entry_gpa, .is_bzimage = false };
 }
 
-pub fn configurePvhBsp(vcpu_fd: i32, entry_gpa: u64) !void {
+pub fn configurePvhBsp(vcpu_fd: i32, target: BootTarget) !void {
     var sregs: kvm.KvmSregs = .{};
     _ = try kvm.ioctl(vcpu_fd, kvm.KVM_GET_SREGS, @intFromPtr(&sregs));
 
@@ -228,8 +320,9 @@ pub fn configurePvhBsp(vcpu_fd: i32, entry_gpa: u64) !void {
     _ = try kvm.ioctl(vcpu_fd, kvm.KVM_SET_SREGS, @intFromPtr(&sregs));
 
     var regs: kvm.KvmRegs = .{
-        .rip = entry_gpa,
-        .rbx = HVM_START_INFO_GPA,
+        .rip = target.entry_gpa,
+        .rbx = if (target.is_bzimage) 0 else HVM_START_INFO_GPA,
+        .rsi = if (target.is_bzimage) HVM_START_INFO_GPA else 0,
         .rflags = 0x2,
     };
     _ = try kvm.ioctl(vcpu_fd, kvm.KVM_SET_REGS, @intFromPtr(&regs));
