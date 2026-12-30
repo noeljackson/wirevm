@@ -1,0 +1,7 @@
+version: 1
+image: workspace
+cpu: "4"
+memory: 8GB
+disk: 40GB
+workspace:
+  path_mode: mount

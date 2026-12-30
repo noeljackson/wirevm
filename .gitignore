@@ -1,0 +1,9 @@
+.zig-cache/
+zig-out/
+.test-artifacts/
+*.raw
+*.img
+*.sock
+*.log
+*.elf
+*.o

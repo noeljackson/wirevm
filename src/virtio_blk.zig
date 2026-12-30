@@ -1,0 +1,535 @@
+const std = @import("std");
+const linux = std.os.linux;
+const posix = std.posix;
+const kvm = @import("kvm.zig");
+const virtio = @import("virtio.zig");
+const qcow2 = @import("qcow2.zig");
+const sec = @import("security.zig");
+
+const VIRTIO_BLK_F_SIZE_MAX: u64 = 1 << 1;
+const VIRTIO_BLK_F_SEG_MAX: u64 = 1 << 2;
+const VIRTIO_BLK_F_RO: u64 = 1 << 5;
+const VIRTIO_BLK_F_FLUSH: u64 = 1 << 9;
+const VIRTIO_BLK_F_MQ: u64 = 1 << 12;
+const VIRTIO_RING_F_INDIRECT_DESC: u64 = 1 << 28;
+const VIRTIO_RING_F_EVENT_IDX: u64 = 1 << 29;
+
+const VIRTIO_BLK_T_IN: u32 = 0;
+const VIRTIO_BLK_T_OUT: u32 = 1;
+const VIRTIO_BLK_T_FLUSH: u32 = 4;
+const VIRTIO_BLK_T_GET_ID: u32 = 8;
+
+const VIRTIO_BLK_S_OK: u8 = 0;
+const VIRTIO_BLK_S_IOERR: u8 = 1;
+const VIRTIO_BLK_S_UNSUPP: u8 = 2;
+
+pub const DiskSpec = struct {
+    path: []const u8,
+    id: []const u8,
+    serial: []const u8,
+    readonly: bool = false,
+    direct: bool = false,
+};
+
+pub const BlkQueueWorker = struct {
+    active: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    irq_status: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    next_avail: std.atomic.Value(u16) = std.atomic.Value(u16).init(0),
+    next_used: std.atomic.Value(u16) = std.atomic.Value(u16).init(0),
+    kick_fd: i32 = -1,
+    call_fd: i32 = -1,
+    disk_fd: i32 = -1,
+    qcow2_img: ?qcow2.Qcow2Image = null,
+    readonly: bool = false,
+    disk_size: u64 = 0,
+    mmap_ptr: ?[*]align(4096) const u8 = null,
+    mmap_len: usize = 0,
+    desc_gpa: u64 = 0,
+    avail_gpa: u64 = 0,
+    used_gpa: u64 = 0,
+    qsize: u16 = 512,
+    serial: [20]u8 = .{0} ** 20,
+    serial_len: usize = 0,
+    mem: kvm.GuestMem = .{ .base = undefined, .size = 0 },
+};
+
+pub const VirtioBlk = struct {
+    slot: u32,
+    mmio: virtio.VirtioMmioState,
+    queues: [2]virtio.VirtQueue,
+    workers: [2]*BlkQueueWorker,
+    fd: i32,
+    disk_size: u64,
+    num_sectors: u64,
+    readonly: bool,
+    id: []const u8,
+    serial: []const u8,
+    path: []const u8,
+
+    pub fn open(alloc: std.mem.Allocator, spec: DiskSpec, slot: u32, irq: u32) !VirtioBlk {
+        var flags: posix.O = .{
+            .ACCMODE = if (spec.readonly) .RDONLY else .RDWR,
+            .CLOEXEC = true,
+        };
+        if (spec.direct) flags.DIRECT = true;
+        const fd = try posix.open(spec.path, flags, 0);
+        errdefer posix.close(fd);
+
+        const st = try posix.fstat(fd);
+        const qimg = qcow2.Qcow2Image.probe(fd);
+        const disk_size: u64 = if (qimg) |q| q.size else if (st.size > 0) @intCast(st.size) else 0;
+        const feats = VIRTIO_BLK_F_SIZE_MAX |
+            VIRTIO_BLK_F_SEG_MAX |
+            VIRTIO_BLK_F_FLUSH |
+            VIRTIO_BLK_F_MQ |
+            VIRTIO_RING_F_INDIRECT_DESC |
+            VIRTIO_RING_F_EVENT_IDX |
+            (if (spec.readonly) VIRTIO_BLK_F_RO else 0);
+
+        const w0 = try alloc.create(BlkQueueWorker);
+        w0.* = .{ .qcow2_img = qimg };
+        const w1 = try alloc.create(BlkQueueWorker);
+        w1.* = .{ .qcow2_img = qimg };
+
+        // Optional PROT_READ mmap for zero-syscall reads on raw images
+        if (qimg == null and disk_size > 0 and disk_size <= 256 * 1024 * 1024) {
+            const m = linux.mmap(null, @intCast(disk_size), linux.PROT.READ, .{ .TYPE = .SHARED }, fd, 0);
+            if (linux.E.init(m) == .SUCCESS) {
+                const ptr: [*]align(4096) const u8 = @ptrFromInt(m);
+                w0.mmap_ptr = ptr;
+                w0.mmap_len = @intCast(disk_size);
+                w1.mmap_ptr = ptr;
+                w1.mmap_len = @intCast(disk_size);
+            }
+        }
+
+        return .{
+            .slot = slot,
+            .mmio = virtio.VirtioMmioState.init(virtio.VIRTIO_ID_BLK, irq, feats),
+            .queues = .{ virtio.VirtQueue.init(512), virtio.VirtQueue.init(512) },
+            .workers = .{ w0, w1 },
+            .fd = fd,
+            .disk_size = disk_size,
+            .num_sectors = disk_size / 512,
+            .readonly = spec.readonly,
+            .id = spec.id,
+            .serial = spec.serial,
+            .path = spec.path,
+        };
+    }
+
+    pub fn readConfig(self: VirtioBlk, off: u64, len: u64) u64 {
+        var cfg: [40]u8 = .{0} ** 40;
+        std.mem.writeInt(u64, cfg[0..8], self.num_sectors, .little);
+        std.mem.writeInt(u32, cfg[8..12], 1048576, .little); // size_max = 1 MiB
+        std.mem.writeInt(u32, cfg[12..16], 254, .little); // seg_max = 254
+        std.mem.writeInt(u16, cfg[34..36], 2, .little); // num_queues = 2
+        var val: u64 = 0;
+        for (0..@min(len, 8)) |i| {
+            if (off + i < cfg.len) {
+                val |= @as(u64, cfg[@intCast(off + i)]) << @intCast(i * 8);
+            }
+        }
+        return val;
+    }
+
+    pub fn mmioRead(self: VirtioBlk, off: u64, len: u64) u64 {
+        if (off >= virtio.REG_CONFIG_BASE) {
+            return self.readConfig(off - virtio.REG_CONFIG_BASE, len);
+        }
+        var v = self.mmio.readReg(off, &self.queues);
+        if (off == virtio.REG_INTERRUPT_STATUS) {
+            v |= self.workers[0].irq_status.load(.acquire);
+            v |= self.workers[1].irq_status.load(.acquire);
+        }
+        return v;
+    }
+
+    pub fn activateWorker(self: *VirtioBlk, qidx: usize, vm_fd: i32, mem: kvm.GuestMem) void {
+        const w = self.workers[qidx];
+        if (w.active.load(.acquire) != 0 or !self.queues[qidx].ready) return;
+
+        const kick_fd: i32 = @intCast(linux.eventfd(0, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC));
+        const call_fd: i32 = @intCast(linux.eventfd(0, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC));
+        if (kick_fd < 0 or call_fd < 0) return;
+
+        const mmio_gpa = kvm.VIRTIO_MMIO_BASE_GPA + @as(u64, self.slot) * kvm.VIRTIO_MMIO_STRIDE;
+        var ioev = kvm.KvmIoeventfd{
+            .datamatch = qidx,
+            .addr = mmio_gpa + virtio.REG_QUEUE_NOTIFY,
+            .len = 4,
+            .fd = kick_fd,
+            .flags = kvm.KVM_IOEVENTFD_FLAG_DATAMATCH,
+        };
+        if (kvm.ioctlRaw(vm_fd, kvm.KVM_IOEVENTFD, @intFromPtr(&ioev)) < 0) {
+            posix.close(kick_fd);
+            posix.close(call_fd);
+            return;
+        }
+        var irqfd = kvm.KvmIrqfd{
+            .fd = @intCast(call_fd),
+            .gsi = self.mmio.irq,
+        };
+        if (kvm.ioctlRaw(vm_fd, kvm.KVM_IRQFD, @intFromPtr(&irqfd)) < 0) {
+            ioev.flags |= kvm.KVM_IOEVENTFD_FLAG_DEASSIGN;
+            _ = kvm.ioctlRaw(vm_fd, kvm.KVM_IOEVENTFD, @intFromPtr(&ioev));
+            posix.close(kick_fd);
+            posix.close(call_fd);
+            return;
+        }
+
+        w.kick_fd = kick_fd;
+        w.call_fd = call_fd;
+        w.disk_fd = self.fd;
+        w.readonly = self.readonly;
+        w.disk_size = self.disk_size;
+        w.desc_gpa = self.queues[qidx].desc_gpa;
+        w.avail_gpa = self.queues[qidx].avail_gpa;
+        w.used_gpa = self.queues[qidx].used_gpa;
+        w.qsize = self.queues[qidx].size;
+        w.next_avail.store(self.queues[qidx].next_avail, .release);
+        w.next_used.store(self.queues[qidx].next_used, .release);
+        const slen = @min(self.serial.len, 20);
+        @memcpy(w.serial[0..slen], self.serial[0..slen]);
+        w.serial_len = slen;
+        w.mem = mem;
+        w.active.store(1, .release);
+    }
+
+    pub fn mmioWrite(self: *VirtioBlk, vm_fd: i32, mem: kvm.GuestMem, off: u64, val: u32) void {
+        if (off >= virtio.REG_CONFIG_BASE) return;
+        if (off == virtio.REG_INTERRUPT_ACK) {
+            _ = self.workers[0].irq_status.fetchAnd(~val, .acq_rel);
+            _ = self.workers[1].irq_status.fetchAnd(~val, .acq_rel);
+        }
+        const notify = self.mmio.writeReg(off, val, &self.queues);
+        if (off == virtio.REG_QUEUE_READY and val != 0) {
+            const qidx = self.mmio.queue_sel;
+            if (qidx < 2) self.activateWorker(qidx, vm_fd, mem);
+        }
+        if (notify) |qidx| {
+            if (qidx < 2 and self.workers[qidx].active.load(.acquire) == 0) {
+                self.activateWorker(qidx, vm_fd, mem);
+            }
+        }
+    }
+};
+
+const PendingWrite = struct {
+    iovs: [256]posix.iovec_const = undefined,
+    status_ptr: *u8 = undefined,
+    head: u16 = 0,
+};
+
+fn doReadDirect(w: *BlkQueueWorker, iovs: []const posix.iovec, file_off: u64) bool {
+    if (w.mmap_ptr) |mptr| {
+        var off = file_off;
+        for (iovs) |iv| {
+            if (off + iv.len > w.mmap_len) return false;
+            @memcpy(iv.base[0..iv.len], mptr[off .. off + iv.len]);
+            off += iv.len;
+        }
+        return true;
+    }
+    const r = linux.preadv(w.disk_fd, iovs.ptr, @intCast(iovs.len), @intCast(file_off));
+    return linux.E.init(r) == .SUCCESS;
+}
+
+pub fn blkWorkerLoop(w: *BlkQueueWorker) void {
+    // Wait until queue is activated by guest driver
+    while (w.active.load(.acquire) == 0) {
+        if (kvm.g_shutdown.load(.acquire) != 0) return;
+        std.time.sleep(2 * std.time.ns_per_ms);
+    }
+
+    // Set up native Zig IoUring for pipelined async writes (with registered fixed file!)
+    var ring_opt: ?linux.IoUring = if (w.qcow2_img == null) blk: {
+        var r = linux.IoUring.init(128, 0) catch break :blk null;
+        const fds = [_]posix.fd_t{w.disk_fd};
+        r.register_files(&fds) catch {};
+        break :blk r;
+    } else null;
+    defer if (ring_opt) |*r| r.deinit();
+
+    // Enforce minimal per-thread Seccomp-BPF filter for blk worker
+    _ = sec.applySeccompBlkThread();
+
+    var pending: [64]PendingWrite = undefined;
+    var pending_count: usize = 0;
+
+    var pfd = [_]posix.pollfd{.{ .fd = w.kick_fd, .events = posix.POLL.IN, .revents = 0 }};
+
+    while (kvm.g_shutdown.load(.acquire) == 0) {
+        if (kvm.g_paused.load(.acquire) != 0) {
+            std.time.sleep(2 * std.time.ns_per_ms);
+            continue;
+        }
+
+        const mem = w.mem;
+        const qsize = w.qsize;
+        var next_avail = w.next_avail.load(.acquire);
+        var next_used = w.next_used.load(.acquire);
+
+        const avail_idx_off = mem.gpaToOff(w.avail_gpa + 2, 2) orelse break;
+        const avail_idx_ptr: *const u16 = @ptrCast(@alignCast(mem.base + avail_idx_off));
+        const used_idx_off = mem.gpaToOff(w.used_gpa + 2, 2) orelse break;
+        const used_idx_ptr: *u16 = @ptrCast(@alignCast(mem.base + used_idx_off));
+        const avail_ev_off = mem.gpaToOff(w.used_gpa + 4 + @as(u64, qsize) * 8, 2);
+
+        var did_any = false;
+        while (true) {
+            const avail_idx = @atomicLoad(u16, avail_idx_ptr, .acquire);
+            if (avail_idx == next_avail) {
+                // Flush any pipelined io_uring writes before going to sleep
+                if (pending_count > 0) {
+                    if (ring_opt) |*ring| {
+                        _ = ring.submit_and_wait(@intCast(pending_count)) catch {};
+                        var cqes: [64]linux.io_uring_cqe = undefined;
+                        const got = ring.copy_cqes(&cqes, @intCast(pending_count)) catch 0;
+                        for (cqes[0..got]) |cqe| {
+                            const idx: usize = @intCast(cqe.user_data);
+                            if (idx < pending_count) {
+                                pending[idx].status_ptr.* = if (cqe.res >= 0) VIRTIO_BLK_S_OK else VIRTIO_BLK_S_IOERR;
+                                const slot = next_used % qsize;
+                                if (mem.gpaToOff(w.used_gpa + 4 + @as(u64, slot) * 8, 8)) |uoff| {
+                                    @as(*u32, @ptrCast(@alignCast(mem.base + uoff))).* = pending[idx].head;
+                                    @as(*u32, @ptrCast(@alignCast(mem.base + uoff + 4))).* = 1;
+                                }
+                                next_used +%= 1;
+                            }
+                        }
+                        pending_count = 0;
+                        @atomicStore(u16, used_idx_ptr, next_used, .release);
+                        did_any = true;
+                    }
+                }
+                if (avail_ev_off) |eoff| {
+                    @atomicStore(u16, @as(*u16, @ptrCast(@alignCast(mem.base + eoff))), next_avail, .release);
+                }
+                if (@atomicLoad(u16, avail_idx_ptr, .acquire) != next_avail) continue;
+                break;
+            }
+
+            const ring_slot = next_avail % qsize;
+            const ent_off = mem.gpaToOff(w.avail_gpa + 4 + @as(u64, ring_slot) * 2, 2) orelse break;
+            const head = @atomicLoad(u16, @as(*const u16, @ptrCast(@alignCast(mem.base + ent_off))), .acquire);
+            next_avail +%= 1;
+
+            if (head >= qsize) continue;
+            const h_off = mem.gpaToOff(w.desc_gpa + @as(u64, head) * 16, 16) orelse continue;
+            const h_desc: *const virtio.VirtDesc = @ptrCast(@alignCast(mem.base + h_off));
+
+            // Support both direct and INDIRECT_DESC chains
+            var tbl_gpa = w.desc_gpa;
+            var tbl_len: u32 = qsize;
+            var cur_idx: u16 = head;
+            var cur_desc = h_desc.*;
+            if ((cur_desc.flags & virtio.VRING_DESC_F_INDIRECT) != 0) {
+                if (cur_desc.len < 32 or (cur_desc.len & 15) != 0) continue;
+                tbl_gpa = cur_desc.addr;
+                tbl_len = cur_desc.len / 16;
+                cur_idx = 0;
+                const ioff = mem.gpaToOff(tbl_gpa, 16) orelse continue;
+                cur_desc = @as(*const virtio.VirtDesc, @ptrCast(@alignCast(mem.base + ioff))).*;
+            }
+
+            if (cur_desc.len < 16) continue;
+            const hdr_slice = mem.slice(cur_desc.addr, 16) orelse continue;
+            const req_type = std.mem.readInt(u32, hdr_slice[0..4], .little);
+            const sector = std.mem.readInt(u64, hdr_slice[8..16], .little);
+
+            var data_descs: [256]virtio.VirtDesc = undefined;
+            var n_data: usize = 0;
+            var status_desc: ?virtio.VirtDesc = null;
+            var steps: u32 = 0;
+            while ((cur_desc.flags & virtio.VRING_DESC_F_NEXT) != 0 and steps < 258) : (steps += 1) {
+                if (cur_desc.next >= tbl_len) break;
+                const doff = mem.gpaToOff(tbl_gpa + @as(u64, cur_desc.next) * 16, 16) orelse break;
+                cur_desc = @as(*const virtio.VirtDesc, @ptrCast(@alignCast(mem.base + doff))).*;
+                if ((cur_desc.flags & virtio.VRING_DESC_F_NEXT) == 0) {
+                    status_desc = cur_desc;
+                    break;
+                }
+                if (n_data < 256) {
+                    data_descs[n_data] = cur_desc;
+                    n_data += 1;
+                }
+            }
+            const sdesc = status_desc orelse continue;
+            const status_off = mem.gpaToOff(sdesc.addr, 1) orelse continue;
+            const status_ptr: *u8 = @ptrCast(mem.base + status_off);
+
+            var used_len: u32 = 1;
+            var status: u8 = VIRTIO_BLK_S_OK;
+            var deferred_write = false;
+
+            if (req_type == VIRTIO_BLK_T_IN) {
+                if (w.qcow2_img) |qimg| {
+                    var off_q = sector * 512;
+                    var total_len: u32 = 0;
+                    var ok = true;
+                    for (data_descs[0..n_data]) |d| {
+                        if (d.len == 0) continue;
+                        const s = mem.slice(d.addr, d.len) orelse { ok = false; break; };
+                        if (!qimg.readAt(off_q, s)) { ok = false; break; }
+                        off_q += d.len;
+                        total_len += d.len;
+                    }
+                    if (!ok) status = VIRTIO_BLK_S_IOERR else used_len += total_len;
+                } else {
+                    var iovs: [256]posix.iovec = undefined;
+                    var niov: usize = 0;
+                    var total_len: u32 = 0;
+                    var ok = true;
+                    for (data_descs[0..n_data]) |d| {
+                        if (d.len == 0) continue;
+                        const s = mem.slice(d.addr, d.len) orelse {
+                            ok = false;
+                            break;
+                        };
+                        if (niov > 0 and iovs[niov - 1].base + iovs[niov - 1].len == s.ptr) {
+                            iovs[niov - 1].len += s.len;
+                        } else {
+                            iovs[niov] = .{ .base = s.ptr, .len = s.len };
+                            niov += 1;
+                        }
+                        total_len += d.len;
+                    }
+                    if (!ok or (niov > 0 and !doReadDirect(w, iovs[0..niov], sector * 512))) {
+                        status = VIRTIO_BLK_S_IOERR;
+                    } else {
+                        used_len += total_len;
+                    }
+                }
+            } else if (req_type == VIRTIO_BLK_T_OUT) {
+                if (w.readonly) {
+                    status = VIRTIO_BLK_S_IOERR;
+                } else if (w.qcow2_img) |qimg| {
+                    var off_q = sector * 512;
+                    var ok = true;
+                    for (data_descs[0..n_data]) |d| {
+                        if (d.len == 0) continue;
+                        const s = mem.slice(d.addr, d.len) orelse { ok = false; break; };
+                        if (!qimg.writeAt(off_q, s)) { ok = false; break; }
+                        off_q += d.len;
+                    }
+                    if (!ok) status = VIRTIO_BLK_S_IOERR;
+                } else if (n_data > 0) {
+                    if (ring_opt) |*ring| {
+                        if (pending_count < 64) {
+                            const pw = &pending[pending_count];
+                            var niov: usize = 0;
+                            var ok = true;
+                            for (data_descs[0..n_data]) |d| {
+                                if (d.len == 0) continue;
+                                const s = mem.slice(d.addr, d.len) orelse {
+                                    ok = false;
+                                    break;
+                                };
+                                if (niov > 0 and pw.iovs[niov - 1].base + pw.iovs[niov - 1].len == s.ptr) {
+                                    pw.iovs[niov - 1].len += s.len;
+                                } else {
+                                    pw.iovs[niov] = .{ .base = s.ptr, .len = s.len };
+                                    niov += 1;
+                                }
+                            }
+                            if (ok and niov > 0) {
+                                if (ring.writev(pending_count, 0, pw.iovs[0..niov], sector * 512)) |sqe| {
+                                    sqe.flags |= linux.IOSQE_FIXED_FILE;
+                                    pw.status_ptr = status_ptr;
+                                    pw.head = head;
+                                    pending_count += 1;
+                                    deferred_write = true;
+                                } else |_| {}
+                            }
+                        }
+                    }
+                    if (!deferred_write) {
+                        var iovs: [256]posix.iovec_const = undefined;
+                        var niov: usize = 0;
+                        var ok = true;
+                        for (data_descs[0..n_data]) |d| {
+                            if (d.len == 0) continue;
+                            const s = mem.slice(d.addr, d.len) orelse {
+                                ok = false;
+                                break;
+                            };
+                            iovs[niov] = .{ .base = s.ptr, .len = s.len };
+                            niov += 1;
+                        }
+                        if (!ok or (niov > 0 and linux.E.init(linux.pwritev(w.disk_fd, &iovs, @intCast(niov), @intCast(sector * 512))) != .SUCCESS)) {
+                            status = VIRTIO_BLK_S_IOERR;
+                        }
+                    }
+                }
+            } else if (req_type == VIRTIO_BLK_T_FLUSH) {
+                // Flush pending io_uring writes first, then fdatasync
+                if (pending_count > 0) {
+                    if (ring_opt) |*ring| {
+                        _ = ring.submit_and_wait(@intCast(pending_count)) catch {};
+                        var cqes: [64]linux.io_uring_cqe = undefined;
+                        const got = ring.copy_cqes(&cqes, @intCast(pending_count)) catch 0;
+                        for (cqes[0..got]) |cqe| {
+                            const idx: usize = @intCast(cqe.user_data);
+                            if (idx < pending_count) {
+                                pending[idx].status_ptr.* = if (cqe.res >= 0) VIRTIO_BLK_S_OK else VIRTIO_BLK_S_IOERR;
+                                const slot = next_used % qsize;
+                                if (mem.gpaToOff(w.used_gpa + 4 + @as(u64, slot) * 8, 8)) |uoff| {
+                                    @as(*u32, @ptrCast(@alignCast(mem.base + uoff))).* = pending[idx].head;
+                                    @as(*u32, @ptrCast(@alignCast(mem.base + uoff + 4))).* = 1;
+                                }
+                                next_used +%= 1;
+                            }
+                        }
+                        pending_count = 0;
+                    }
+                }
+                if (!w.readonly and linux.E.init(linux.fdatasync(w.disk_fd)) != .SUCCESS) {
+                    status = VIRTIO_BLK_S_IOERR;
+                }
+            } else if (req_type == VIRTIO_BLK_T_GET_ID) {
+                if (n_data > 0) {
+                    const d = data_descs[0];
+                    const n = @min(@as(usize, d.len), 20);
+                    if (mem.slice(d.addr, n)) |dst| {
+                        @memset(dst, 0);
+                        const c = @min(n, w.serial_len);
+                        @memcpy(dst[0..c], w.serial[0..c]);
+                        used_len += @intCast(n);
+                    } else {
+                        status = VIRTIO_BLK_S_IOERR;
+                    }
+                }
+            } else {
+                status = VIRTIO_BLK_S_UNSUPP;
+            }
+
+            if (!deferred_write) {
+                status_ptr.* = status;
+                const slot = next_used % qsize;
+                if (mem.gpaToOff(w.used_gpa + 4 + @as(u64, slot) * 8, 8)) |uoff| {
+                    @as(*u32, @ptrCast(@alignCast(mem.base + uoff))).* = head;
+                    @as(*u32, @ptrCast(@alignCast(mem.base + uoff + 4))).* = used_len;
+                }
+                next_used +%= 1;
+                did_any = true;
+            }
+        }
+
+        w.next_avail.store(next_avail, .release);
+        w.next_used.store(next_used, .release);
+        if (did_any) {
+            @atomicStore(u16, used_idx_ptr, next_used, .release);
+            _ = w.irq_status.fetchOr(1, .acq_rel);
+            const one: u64 = 1;
+            _ = posix.write(w.call_fd, std.mem.asBytes(&one)) catch {};
+        }
+
+        // Wait on ioeventfd kick
+        const r = posix.poll(&pfd, 10) catch 0;
+        if (r > 0) {
+            var cnt: u64 = 0;
+            _ = posix.read(w.kick_fd, std.mem.asBytes(&cnt)) catch {};
+        }
+    }
+}

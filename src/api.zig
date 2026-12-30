@@ -1,0 +1,303 @@
+const std = @import("std");
+const linux = std.os.linux;
+const posix = std.posix;
+const kvm = @import("kvm.zig");
+const snap = @import("snapshot.zig");
+
+pub const ApiCallbacks = struct {
+    ctx_ptr: *anyopaque,
+    save_mmio: *const fn (*anyopaque) void,
+    restore_mmio: *const fn (*anyopaque) void,
+    add_disk: *const fn (*anyopaque, []const u8, []const u8, []const u8) bool,
+    resize_balloon: *const fn (*anyopaque, u64) bool,
+};
+
+pub const ApiCtx = struct {
+    alloc: std.mem.Allocator,
+    listen_fd: i32,
+    vm_fd: i32,
+    num_vcpus: u32,
+    max_vcpus: u32,
+    guest_mem: kvm.GuestMem,
+    config_json: []const u8,
+    cb: ApiCallbacks,
+};
+
+pub fn unixListen(path: []const u8) !i32 {
+    posix.unlink(path) catch {};
+    const fd = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC, 0);
+    errdefer posix.close(fd);
+    var addr: posix.sockaddr.un = .{ .family = posix.AF.UNIX, .path = .{0} ** 108 };
+    if (path.len >= addr.path.len) return error.NameTooLong;
+    @memcpy(addr.path[0..path.len], path);
+    try posix.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
+    try posix.listen(fd, 32);
+    return fd;
+}
+
+fn writeAll(fd: i32, data: []const u8) void {
+    var done: usize = 0;
+    while (done < data.len) {
+        const n = posix.write(fd, data[done..]) catch |err| switch (err) {
+            error.WouldBlock => {
+                var p = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
+                if ((posix.poll(&p, 50) catch 0) <= 0) return;
+                continue;
+            },
+            else => return,
+        };
+        if (n == 0) return;
+        done += n;
+    }
+}
+
+fn sendHttp(cfd: i32, status: []const u8, body: []const u8, keep_alive: bool) void {
+    var buf: [2048]u8 = undefined;
+    const conn = if (keep_alive) "keep-alive" else "close";
+    const resp = std.fmt.bufPrint(
+        &buf,
+        "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: {s}\r\n\r\n{s}",
+        .{ status, body.len, conn, body },
+    ) catch return;
+    writeAll(cfd, resp);
+}
+
+fn extractJsonStr(body: []const u8, key: []const u8) ?[]const u8 {
+    var needle_buf: [64]u8 = undefined;
+    const needle = std.fmt.bufPrint(&needle_buf, "\"{s}\"", .{key}) catch return null;
+    const idx = std.mem.indexOf(u8, body, needle) orelse return null;
+    var p = idx + needle.len;
+    while (p < body.len and body[p] != ':') : (p += 1) {}
+    if (p >= body.len) return null;
+    p += 1;
+    while (p < body.len and body[p] != '"') : (p += 1) {}
+    if (p >= body.len) return null;
+    p += 1;
+    const start = p;
+    while (p < body.len and body[p] != '"') : (p += 1) {}
+    if (p > body.len) return null;
+    return body[start..p];
+}
+
+fn extractJsonU64(body: []const u8, key: []const u8) ?u64 {
+    var needle_buf: [64]u8 = undefined;
+    const needle = std.fmt.bufPrint(&needle_buf, "\"{s}\"", .{key}) catch return null;
+    const idx = std.mem.indexOf(u8, body, needle) orelse return null;
+    var p = idx + needle.len;
+    while (p < body.len and body[p] != ':') : (p += 1) {}
+    if (p >= body.len) return null;
+    p += 1;
+    while (p < body.len and (body[p] == ' ' or body[p] == '\t' or body[p] == '"')) : (p += 1) {}
+    const start = p;
+    while (p < body.len and body[p] >= '0' and body[p] <= '9') : (p += 1) {}
+    if (p == start) return null;
+    return std.fmt.parseInt(u64, body[start..p], 10) catch null;
+}
+
+fn handleConn(cfd: i32, ctx: *ApiCtx) void {
+    defer posix.close(cfd);
+    var buf: [4096]u8 = undefined;
+    var pfd = [_]posix.pollfd{.{ .fd = cfd, .events = posix.POLL.IN, .revents = 0 }};
+
+    while (kvm.g_shutdown.load(.acquire) == 0) {
+        var got: usize = 0;
+        var tries: u32 = 0;
+        while (tries < 50) : (tries += 1) {
+            const n = posix.read(cfd, &buf) catch |err| switch (err) {
+                error.WouldBlock => {
+                    if ((posix.poll(&pfd, 20) catch 0) <= 0) {
+                        if (kvm.g_shutdown.load(.acquire) != 0) return;
+                    }
+                    continue;
+                },
+                else => return,
+            };
+            if (n == 0) return;
+            got = n;
+            break;
+        }
+        if (got == 0) return;
+
+        // Fast binary prewarm restore frame: [0x01][len_u16_le][snap_dir_bytes] -> replies [0x00] / [0x01]
+        if (buf[0] == 1 and got >= 3) {
+            const dlen = std.mem.readInt(u16, buf[1..3], .little);
+            if (3 + dlen <= got) {
+                if (kvm.g_paused.load(.acquire) == 0) {
+                    kvm.setPaused(true);
+                    _ = kvm.waitAllVcpusPaused(1000);
+                }
+                const dir = buf[3 .. 3 + dlen];
+                var sp_buf: [256]u8 = undefined;
+                var mp_buf: [256]u8 = undefined;
+                const sp = std.fmt.bufPrint(&sp_buf, "{s}/state.bin", .{dir}) catch "";
+                const mp = std.fmt.bufPrint(&mp_buf, "{s}/memory-ranges", .{dir}) catch "";
+                const ok = if (snap.prewarmRestoreNow(ctx.vm_fd, ctx.num_vcpus, ctx.guest_mem.base, ctx.guest_mem.size, sp, mp)) |_| true else |_| false;
+                if (ok) {
+                    ctx.cb.restore_mmio(ctx.cb.ctx_ptr);
+                    kvm.setPaused(false);
+                }
+                const reply = [_]u8{if (ok) 0 else 1};
+                writeAll(cfd, &reply);
+                continue;
+            }
+        }
+
+        const req = buf[0..got];
+        const keep_alive = std.mem.indexOf(u8, req, "Connection: keep-alive") != null or
+            std.mem.indexOf(u8, req, "connection: keep-alive") != null;
+        const body = if (std.mem.indexOf(u8, req, "\r\n\r\n")) |bpos| req[bpos + 4 ..] else "";
+
+        if (std.mem.startsWith(u8, req, "GET /api/v1/vmm.ping ")) {
+            var b: [128]u8 = undefined;
+            const out = std.fmt.bufPrint(&b, "{{\"version\":\"zig-hypervisor 0.1.0\",\"pid\":{d}}}", .{linux.getpid()}) catch "{}";
+            sendHttp(cfd, "200 OK", out, keep_alive);
+        } else if (std.mem.startsWith(u8, req, "GET /api/v1/vm.info ")) {
+            var b: [256]u8 = undefined;
+            const st = if (kvm.g_paused.load(.acquire) != 0) "Paused" else "Running";
+            const out = std.fmt.bufPrint(
+                &b,
+                "{{\"state\":\"{s}\",\"vcpus\":{d},\"max_vcpus\":{d},\"memory_actual_size\":{d}}}",
+                .{ st, kvm.g_desired_vcpus.load(.acquire), ctx.max_vcpus, ctx.guest_mem.size },
+            ) catch "{}";
+            sendHttp(cfd, "200 OK", out, keep_alive);
+        } else if (std.mem.startsWith(u8, req, "PUT /api/v1/vm.pause ")) {
+            kvm.setPaused(true);
+            if (kvm.waitAllVcpusPaused(5000)) {
+                sendHttp(cfd, "204 No Content", "", keep_alive);
+            } else {
+                sendHttp(cfd, "500 Internal Server Error", "[\"Timed out pausing vCPUs\"]", keep_alive);
+            }
+        } else if (std.mem.startsWith(u8, req, "PUT /api/v1/vm.resume ")) {
+            kvm.setPaused(false);
+            sendHttp(cfd, "204 No Content", "", keep_alive);
+        } else if (std.mem.startsWith(u8, req, "PUT /api/v1/vm.snapshot ")) {
+            if (kvm.g_paused.load(.acquire) == 0) {
+                sendHttp(cfd, "500 Internal Server Error", "[\"VM must be paused before snapshot\"]", keep_alive);
+                if (!keep_alive) return;
+                continue;
+            }
+            const dest_url = extractJsonStr(body, "destination_url") orelse {
+                sendHttp(cfd, "400 Bad Request", "[\"Missing destination_url\"]", keep_alive);
+                if (!keep_alive) return;
+                continue;
+            };
+            const dir = if (std.mem.startsWith(u8, dest_url, "file://")) dest_url[7..] else dest_url;
+            var p1: [256]u8 = undefined;
+            var p2: [256]u8 = undefined;
+            var p3: [256]u8 = undefined;
+            const cfg_p = std.fmt.bufPrint(&p1, "{s}/config.json", .{dir}) catch "";
+            const st_p = std.fmt.bufPrint(&p2, "{s}/state.bin", .{dir}) catch "";
+            const mem_p = std.fmt.bufPrint(&p3, "{s}/memory-ranges", .{dir}) catch "";
+
+            const cfd_out = posix.open(cfg_p, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600) catch {
+                sendHttp(cfd, "500 Internal Server Error", "[\"Failed to write config.json: Permission denied\"]", keep_alive);
+                if (!keep_alive) return;
+                continue;
+            };
+            _ = posix.write(cfd_out, ctx.config_json) catch {};
+            posix.close(cfd_out);
+
+            ctx.cb.save_mmio(ctx.cb.ctx_ptr);
+            snap.saveStateFile(ctx.vm_fd, ctx.num_vcpus, st_p) catch {
+                sendHttp(cfd, "500 Internal Server Error", "[\"Failed to save KVM state\"]", keep_alive);
+                if (!keep_alive) return;
+                continue;
+            };
+            snap.writeMemorySparse(ctx.alloc, ctx.vm_fd, ctx.guest_mem.base, ctx.guest_mem.size, mem_p) catch {
+                sendHttp(cfd, "500 Internal Server Error", "[\"Failed to write memory-ranges\"]", keep_alive);
+                if (!keep_alive) return;
+                continue;
+            };
+            sendHttp(cfd, "204 No Content", "", keep_alive);
+        } else if (std.mem.startsWith(u8, req, "PUT /api/v1/vm.restore ")) {
+            const src_url = extractJsonStr(body, "source_url") orelse {
+                sendHttp(cfd, "400 Bad Request", "[\"Missing source_url\"]", keep_alive);
+                if (!keep_alive) return;
+                continue;
+            };
+            const dir = if (std.mem.startsWith(u8, src_url, "file://")) src_url[7..] else src_url;
+            var sp_buf: [256]u8 = undefined;
+            var mp_buf: [256]u8 = undefined;
+            const sp = std.fmt.bufPrint(&sp_buf, "{s}/state.bin", .{dir}) catch "";
+            const mp = std.fmt.bufPrint(&mp_buf, "{s}/memory-ranges", .{dir}) catch "";
+            if (snap.prewarmRestoreNow(ctx.vm_fd, ctx.num_vcpus, ctx.guest_mem.base, ctx.guest_mem.size, sp, mp)) |_| {
+                ctx.cb.restore_mmio(ctx.cb.ctx_ptr);
+                kvm.setPaused(false);
+                sendHttp(cfd, "204 No Content", "", keep_alive);
+            } else |_| {
+                sendHttp(cfd, "500 Internal Server Error", "[\"Prewarmed restore failed\"]", keep_alive);
+            }
+        } else if (std.mem.startsWith(u8, req, "PUT /api/v1/vm.add-disk ")) {
+            const dpath = extractJsonStr(body, "path") orelse {
+                sendHttp(cfd, "400 Bad Request", "[\"Missing disk path\"]", keep_alive);
+                if (!keep_alive) return;
+                continue;
+            };
+            if (posix.open(dpath, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0)) |fd| {
+                posix.close(fd);
+                const did = extractJsonStr(body, "id") orelse "hotplug-disk";
+                const dser = extractJsonStr(body, "serial") orelse did;
+                if (ctx.cb.add_disk(ctx.cb.ctx_ptr, dpath, did, dser)) {
+                    var rb: [128]u8 = undefined;
+                    const out = std.fmt.bufPrint(&rb, "{{\"id\":\"{s}\"}}", .{did}) catch "{}";
+                    sendHttp(cfd, "200 OK", out, keep_alive);
+                } else {
+                    sendHttp(cfd, "500 Internal Server Error", "[\"No spare hotplug disk slot reserved (--hotplug-slots)\"]", keep_alive);
+                }
+            } else |err| {
+                if (err == error.AccessDenied) {
+                    sendHttp(cfd, "500 Internal Server Error", "[\"Error adding disk: Permission denied (os error 13)\"]", keep_alive);
+                } else {
+                    sendHttp(cfd, "500 Internal Server Error", "[\"Error adding disk: open failed\"]", keep_alive);
+                }
+            }
+        } else if (std.mem.startsWith(u8, req, "PUT /api/v1/vm.resize ")) {
+            var handled = false;
+            if (extractJsonU64(body, "desired_vcpus")) |dv| {
+                if (dv < 1 or dv > ctx.max_vcpus) {
+                    sendHttp(cfd, "400 Bad Request", "[\"desired_vcpus out of range\"]", keep_alive);
+                    if (!keep_alive) return;
+                    continue;
+                }
+                kvm.vcpuSetDesired(@intCast(dv));
+                handled = true;
+            }
+            if (extractJsonU64(body, "balloon_mib")) |bm| {
+                if (!ctx.cb.resize_balloon(ctx.cb.ctx_ptr, bm)) {
+                    sendHttp(cfd, "500 Internal Server Error", "[\"Balloon device not enabled\"]", keep_alive);
+                    if (!keep_alive) return;
+                    continue;
+                }
+                handled = true;
+            }
+            if (handled) {
+                sendHttp(cfd, "204 No Content", "", keep_alive);
+            } else {
+                sendHttp(cfd, "400 Bad Request", "[\"Specify desired_vcpus and/or balloon_mib\"]", keep_alive);
+            }
+        } else if (std.mem.startsWith(u8, req, "PUT /api/v1/vm.shutdown ") or std.mem.startsWith(u8, req, "PUT /api/v1/vmm.shutdown ")) {
+            sendHttp(cfd, "204 No Content", "", false);
+            kvm.requestShutdown();
+            return;
+        } else {
+            sendHttp(cfd, "404 Not Found", "[\"Unknown endpoint\"]", keep_alive);
+        }
+
+        if (!keep_alive) return;
+    }
+}
+
+pub fn apiServerLoop(ctx: *ApiCtx) void {
+    defer posix.close(ctx.listen_fd);
+    var pfd = [_]posix.pollfd{.{ .fd = ctx.listen_fd, .events = posix.POLL.IN, .revents = 0 }};
+    while (kvm.g_shutdown.load(.acquire) == 0) {
+        const cfd = posix.accept(ctx.listen_fd, null, null, posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC) catch |err| switch (err) {
+            error.WouldBlock => {
+                _ = posix.poll(&pfd, 20) catch 0;
+                continue;
+            },
+            else => break,
+        };
+        handleConn(cfd, ctx);
+    }
+}
