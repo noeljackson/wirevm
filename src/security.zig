@@ -127,7 +127,8 @@ const ALLOWED_SYSCALLS = if (builtin.cpu.arch == .aarch64) [_]linux.SYS{
     .rseq,           .prctl,         .sigaltstack,     .restart_syscall,
     .io_uring_setup, .io_uring_enter, .io_uring_register, .statx,
     .fstatat64,      .getrandom,     .fstatfs,         .statfs,
-    .getdents64,     .mremap,
+    .getdents64,     .mremap,        .landlock_create_ruleset,
+    .landlock_add_rule, .landlock_restrict_self,
 } else [_]linux.SYS{
     .read,           .write,         .open,            .openat,          .close,
     .fstat,          .poll,          .lseek,           .mmap,
@@ -146,6 +147,7 @@ const ALLOWED_SYSCALLS = if (builtin.cpu.arch == .aarch64) [_]linux.SYS{
     .restart_syscall, .io_uring_setup, .io_uring_enter, .io_uring_register,
     .statx,          .fstatat64,     .getrandom,       .arch_prctl,
     .fstatfs,        .statfs,        .getdents64,      .mremap,
+    .landlock_create_ruleset, .landlock_add_rule, .landlock_restrict_self,
 };
 
 pub fn applySeccomp() bool {

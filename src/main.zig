@@ -784,6 +784,10 @@ pub fn main() !void {
     }
 
     if (cfg.kernel == null and cfg.restore_dir == null and !cfg.prewarm_restore and cfg.zygote_socket == null and cfg.receive_migration == null) {
+        if (cfg.api_socket) |ap| {
+            try runBareVmmMode(ap, cfg.seccomp_enable);
+            return;
+        }
         std.debug.print("usage: wirevm --kernel <vmlinux> [--initramfs <cpio.gz>] [--cpus boot=N,max=M] [--memory size=NM] [--disk ...] [--vsock ...] [--fs ...] [--net ...] [--rng ...] [--api-socket ...] [--restore ...] [--prewarm-restore] [--zygote <sock>]\n", .{});
         std.process.exit(2);
     }
@@ -1116,4 +1120,175 @@ test {
     _ = pcie_vfio;
     _ = fdt;
     _ = arch_arm64;
+}
+
+const BarePayload = struct {
+    kernel: ?[]const u8 = null,
+    initramfs: ?[]const u8 = null,
+    cmdline: ?[]const u8 = null,
+};
+const BareCreateDoc = struct {
+    cpus: ?SnapCfgCpus = null,
+    memory: ?SnapCfgMem = null,
+    payload: ?BarePayload = null,
+    serial: ?SnapCfgSerial = null,
+    landlock_enable: ?bool = null,
+    landlock_rules: ?[]const SnapCfgLlRule = null,
+};
+
+fn runBareVmmMode(api_sock: []const u8, seccomp_enable: bool) !void {
+    const alloc = std.heap.page_allocator;
+    const kvm_fd = try posix.open("/dev/kvm", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+    defer posix.close(kvm_fd);
+    const vm_fd: i32 = @intCast(try kvm.ioctl(kvm_fd, kvm.KVM_CREATE_VM, 0));
+    defer posix.close(vm_fd);
+    const mmap_size: usize = try kvm.ioctl(kvm_fd, kvm.KVM_GET_VCPU_MMAP_SIZE, 0);
+    const listen_fd = try api.unixListen(api_sock);
+
+    sec.applyProcessHardening();
+    if (seccomp_enable) _ = sec.applySeccomp();
+
+    var serial_mu = std.Thread.Mutex{};
+    var mmio_mu = std.Thread.Mutex{};
+    var ser = serial.Serial16550{ .enabled = false };
+    var bus = MmioBus{
+        .disks = std.ArrayList(virtio_blk.VirtioBlk).init(alloc),
+        .fs_devs = std.ArrayList(virtio_fs.VirtioFs).init(alloc),
+    };
+    defer bus.disks.deinit();
+    defer bus.fs_devs.deinit();
+
+    const BareState = struct {
+        alloc: std.mem.Allocator,
+        kvm_fd: i32,
+        vm_fd: i32,
+        mmap_size: usize,
+        entry_gpa: u64 = 0,
+        serial_mu: *std.Thread.Mutex,
+        ser: *serial.Serial16550,
+        mmio_mu: *std.Thread.Mutex,
+        bus: *MmioBus,
+        api_ctx: *api.ApiCtx = undefined,
+        vcpu_threads: std.ArrayList(std.Thread),
+
+        fn noop(_: *anyopaque) void {}
+        fn denyDisk(_: *anyopaque, _: []const u8, _: []const u8, _: []const u8) bool { return false; }
+        fn denyBalloon(_: *anyopaque, _: u64) bool { return false; }
+
+        fn vmCreate(ptr: *anyopaque, body: []const u8) bool {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const parsed = std.json.parseFromSlice(BareCreateDoc, s.alloc, body, .{ .ignore_unknown_fields = true }) catch return false;
+            const doc = parsed.value;
+            const num_vcpus: u32 = if (doc.cpus) |c| std.math.clamp(c.boot_vcpus orelse 1, 1, 32) else 1;
+            const max_vcpus: u32 = if (doc.cpus) |c| std.math.clamp(@max(c.max_vcpus orelse num_vcpus, num_vcpus), 1, 32) else num_vcpus;
+            const mem_size: u64 = if (doc.memory) |m| (m.size orelse 256 * 1024 * 1024) else 256 * 1024 * 1024;
+            const pay = doc.payload orelse return false;
+            const kpath = pay.kernel orelse return false;
+            const cmdline = pay.cmdline orelse "console=ttyS0 quiet";
+
+            const m = linux.mmap(null, @intCast(mem_size), linux.PROT.READ | linux.PROT.WRITE, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+            if (linux.E.init(m) != .SUCCESS) return false;
+            const ram: [*]u8 = @ptrFromInt(m);
+            _ = linux.madvise(ram, @intCast(mem_size), linux.MADV.HUGEPAGE);
+            _ = linux.madvise(ram, @intCast(mem_size), linux.MADV.DONTDUMP);
+
+            kvm.registerGuestMemory(s.vm_fd, ram, mem_size, true) catch return false;
+            kvm.initVmX86(s.vm_fd) catch return false;
+
+            const gm = kvm.GuestMem{ .base = ram, .size = mem_size };
+            acpi.writeAcpiTables(gm, num_vcpus, max_vcpus, s.bus.totalSlots()) catch return false;
+            s.entry_gpa = pvh.loadPvhKernel(gm, kpath, pay.initramfs, cmdline) catch return false;
+
+            if (doc.landlock_enable orelse false) {
+                var rules = std.ArrayList(sec.LandlockRule).init(s.alloc);
+                defer rules.deinit();
+                if (doc.landlock_rules) |rl| {
+                    for (rl) |r| {
+                        rules.append(.{ .path = r.path, .allow_write = std.mem.eql(u8, r.access orelse "ro", "rw") }) catch {};
+                    }
+                }
+                _ = sec.applyLandlock(rules.items);
+            }
+
+            s.api_ctx.num_vcpus = num_vcpus;
+            s.api_ctx.max_vcpus = max_vcpus;
+            s.api_ctx.guest_mem = gm;
+            s.api_ctx.config_json = s.alloc.dupe(u8, body) catch "{}";
+            return true;
+        }
+
+        fn spawnVcpus(s: *@This(), is_restore: bool) bool {
+            kvm.vcpuSignalsInit(s.api_ctx.num_vcpus, s.api_ctx.max_vcpus);
+            for (0..s.api_ctx.max_vcpus) |id| {
+                const th = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, vcpuLoop, .{VcpuCtx{
+                    .kvm_fd = s.kvm_fd,
+                    .vm_fd = s.vm_fd,
+                    .vcpu_id = @intCast(id),
+                    .num_vcpus = s.api_ctx.max_vcpus,
+                    .entry_gpa = s.entry_gpa,
+                    .is_restore = is_restore,
+                    .prewarm_restore = false,
+                    .mmap_size = s.mmap_size,
+                    .guest_mem = s.api_ctx.guest_mem,
+                    .serial_mu = s.serial_mu,
+                    .ser = s.ser,
+                    .mmio_mu = s.mmio_mu,
+                    .mmio = s.bus,
+                }}) catch return false;
+                s.vcpu_threads.append(th) catch return false;
+            }
+            return true;
+        }
+
+        fn vmBoot(ptr: *anyopaque) bool {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            return s.spawnVcpus(false);
+        }
+
+        fn vmReceiveMigration(ptr: *anyopaque, rurl: []const u8) bool {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            const rec = migration.receiveMigrationDynamic(s.alloc, s.vm_fd, rurl) catch return false;
+            s.api_ctx.guest_mem = .{ .base = rec.ram, .size = rec.ram_size };
+            s.api_ctx.num_vcpus = rec.num_vcpus;
+            s.api_ctx.max_vcpus = rec.num_vcpus;
+            s.bus.restoreFromSnapshot(s.vm_fd, s.api_ctx.guest_mem);
+            return s.spawnVcpus(true);
+        }
+    };
+
+    var st = BareState{
+        .alloc = alloc,
+        .kvm_fd = kvm_fd,
+        .vm_fd = vm_fd,
+        .mmap_size = mmap_size,
+        .serial_mu = &serial_mu,
+        .ser = &ser,
+        .mmio_mu = &mmio_mu,
+        .bus = &bus,
+        .vcpu_threads = std.ArrayList(std.Thread).init(alloc),
+    };
+    var api_ctx = api.ApiCtx{
+        .alloc = alloc,
+        .listen_fd = listen_fd,
+        .vm_fd = vm_fd,
+        .memfd = -1,
+        .num_vcpus = 1,
+        .max_vcpus = 1,
+        .guest_mem = .{ .base = undefined, .size = 0 },
+        .config_json = "{}",
+        .cb = .{
+            .ctx_ptr = &st,
+            .save_mmio = BareState.noop,
+            .restore_mmio = BareState.noop,
+            .add_disk = BareState.denyDisk,
+            .resize_balloon = BareState.denyBalloon,
+            .vm_create = BareState.vmCreate,
+            .vm_boot = BareState.vmBoot,
+            .vm_receive_migration = BareState.vmReceiveMigration,
+        },
+    };
+    st.api_ctx = &api_ctx;
+
+    api.apiServerLoop(&api_ctx);
+    for (st.vcpu_threads.items) |th| th.join();
 }

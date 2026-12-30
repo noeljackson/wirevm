@@ -11,6 +11,9 @@ pub const ApiCallbacks = struct {
     restore_mmio: *const fn (*anyopaque) void,
     add_disk: *const fn (*anyopaque, []const u8, []const u8, []const u8) bool,
     resize_balloon: *const fn (*anyopaque, u64) bool,
+    vm_create: ?*const fn (*anyopaque, []const u8) bool = null,
+    vm_boot: ?*const fn (*anyopaque) bool = null,
+    vm_receive_migration: ?*const fn (*anyopaque, []const u8) bool = null,
 };
 
 pub const ApiCtx = struct {
@@ -65,6 +68,7 @@ fn sendHttp(cfd: i32, status: []const u8, body: []const u8, keep_alive: bool) vo
 }
 
 const SnapshotReq = struct { destination_url: ?[]const u8 = null };
+const RecvMigReq = struct { receiver_url: ?[]const u8 = null };
 const RestoreReq = struct { source_url: ?[]const u8 = null };
 const AddDiskReq = struct { path: ?[]const u8 = null, id: ?[]const u8 = null, serial: ?[]const u8 = null };
 const ResizeReq = struct { desired_vcpus: ?u64 = null, balloon_mib: ?u64 = null };
@@ -126,6 +130,34 @@ fn handleConn(cfd: i32, ctx: *ApiCtx) void {
             }
         }
 
+        const req_hdr = buf[0..got];
+        // If HTTP Content-Length body hasn't fully arrived (e.g., split header + body writes), read until complete.
+        if (std.mem.indexOf(u8, req_hdr, "\r\n\r\n")) |bpos| {
+            const body_start = bpos + 4;
+            var expected_body: usize = 0;
+            if (std.mem.indexOf(u8, req_hdr[0..bpos], "Content-Length:")) |cl_i| {
+                const rest = std.mem.trimLeft(u8, req_hdr[cl_i + 15 .. bpos], " \t");
+                const end = std.mem.indexOfAny(u8, rest, "\r\n") orelse rest.len;
+                expected_body = std.fmt.parseInt(usize, rest[0..end], 10) catch 0;
+            } else if (std.mem.indexOf(u8, req_hdr[0..bpos], "content-length:")) |cl_i| {
+                const rest = std.mem.trimLeft(u8, req_hdr[cl_i + 15 .. bpos], " \t");
+                const end = std.mem.indexOfAny(u8, rest, "\r\n") orelse rest.len;
+                expected_body = std.fmt.parseInt(usize, rest[0..end], 10) catch 0;
+            }
+            var extra_tries: u32 = 0;
+            while (got < @min(buf.len, body_start + expected_body) and extra_tries < 50) : (extra_tries += 1) {
+                const nr = posix.read(cfd, buf[got..]) catch |err| switch (err) {
+                    error.WouldBlock => {
+                        _ = posix.poll(&pfd, 20) catch 0;
+                        continue;
+                    },
+                    else => break,
+                };
+                if (nr == 0) break;
+                got += nr;
+            }
+        }
+
         const req = buf[0..got];
         const keep_alive = std.mem.indexOf(u8, req, "Connection: keep-alive") != null or
             std.mem.indexOf(u8, req, "connection: keep-alive") != null;
@@ -136,14 +168,51 @@ fn handleConn(cfd: i32, ctx: *ApiCtx) void {
             const out = std.fmt.bufPrint(&b, "{{\"version\":\"wirevm 0.1.0\",\"pid\":{d}}}", .{linux.getpid()}) catch "{}";
             sendHttp(cfd, "200 OK", out, keep_alive);
         } else if (std.mem.startsWith(u8, req, "GET /api/v1/vm.info ")) {
-            var b: [256]u8 = undefined;
+            var b: [4096]u8 = undefined;
             const st = if (kvm.g_paused.load(.acquire) != 0) "Paused" else "Running";
+            const cfg_slice = if (ctx.config_json.len > 0) ctx.config_json else "{}";
             const out = std.fmt.bufPrint(
                 &b,
-                "{{\"state\":\"{s}\",\"vcpus\":{d},\"max_vcpus\":{d},\"memory_actual_size\":{d}}}",
-                .{ st, kvm.g_desired_vcpus.load(.acquire), ctx.max_vcpus, ctx.guest_mem.size },
+                "{{\"state\":\"{s}\",\"vcpus\":{d},\"max_vcpus\":{d},\"memory_actual_size\":{d},\"config\":{s}}}",
+                .{ st, kvm.g_desired_vcpus.load(.acquire), ctx.max_vcpus, ctx.guest_mem.size, cfg_slice },
             ) catch "{}";
             sendHttp(cfd, "200 OK", out, keep_alive);
+        } else if (std.mem.startsWith(u8, req, "PUT /api/v1/vm.create ")) {
+            if (ctx.cb.vm_create) |f| {
+                if (f(ctx.cb.ctx_ptr, body)) {
+                    sendHttp(cfd, "204 No Content", "", keep_alive);
+                } else {
+                    sendHttp(cfd, "500 Internal Server Error", "[\"vm.create failed\"]", keep_alive);
+                }
+            } else {
+                sendHttp(cfd, "500 Internal Server Error", "[\"VM already created\"]", keep_alive);
+            }
+        } else if (std.mem.startsWith(u8, req, "PUT /api/v1/vm.boot ")) {
+            if (ctx.cb.vm_boot) |f| {
+                if (f(ctx.cb.ctx_ptr)) {
+                    sendHttp(cfd, "204 No Content", "", keep_alive);
+                } else {
+                    sendHttp(cfd, "500 Internal Server Error", "[\"vm.boot failed\"]", keep_alive);
+                }
+            } else {
+                sendHttp(cfd, "204 No Content", "", keep_alive);
+            }
+        } else if (std.mem.startsWith(u8, req, "PUT /api/v1/vm.receive-migration ")) {
+            const rmreq = parseJson(RecvMigReq, body, &json_scratch) orelse RecvMigReq{};
+            const rurl = rmreq.receiver_url orelse {
+                sendHttp(cfd, "400 Bad Request", "[\"Missing receiver_url\"]", keep_alive);
+                if (!keep_alive) return;
+                continue;
+            };
+            if (ctx.cb.vm_receive_migration) |f| {
+                if (f(ctx.cb.ctx_ptr, rurl)) {
+                    sendHttp(cfd, "204 No Content", "", keep_alive);
+                } else {
+                    sendHttp(cfd, "500 Internal Server Error", "[\"vm.receive-migration failed\"]", keep_alive);
+                }
+            } else {
+                sendHttp(cfd, "500 Internal Server Error", "[\"VM already running\"]", keep_alive);
+            }
         } else if (std.mem.startsWith(u8, req, "GET /api/v1/vm.counters ")) {
             var b: [512]u8 = undefined;
             const out = std.fmt.bufPrint(
@@ -296,14 +365,8 @@ fn handleConn(cfd: i32, ctx: *ApiCtx) void {
                 dest_url,
                 ctx.cb.save_mmio,
                 ctx.cb.ctx_ptr,
-            )) |st| {
-                var mb: [256]u8 = undefined;
-                const out = std.fmt.bufPrint(
-                    &mb,
-                    "{{\"rounds\":{d},\"pages_sent\":{d},\"bytes_sent\":{d},\"downtime_us\":{d}}}",
-                    .{ st.rounds, st.pages_sent, st.bytes_sent, st.downtime_us },
-                ) catch "{}";
-                sendHttp(cfd, "200 OK", out, false);
+            )) |_| {
+                sendHttp(cfd, "204 No Content", "", false);
                 kvm.requestShutdown();
                 return;
             } else |_| {
