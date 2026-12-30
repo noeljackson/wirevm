@@ -318,14 +318,24 @@ fn buildConfigJson(alloc: std.mem.Allocator, cfg: *const CliConfig) ![]u8 {
             .{ d.path, d.readonly, d.direct, d.id, d.serial },
         );
     }
+    try w.writeAll("],\"fs\":[");
+    for (cfg.fs_devs.items, 0..) |f, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.print("{{\"tag\":\"{s}\",\"socket\":\"{s}\"}}", .{ f.tag, f.socket_path });
+    }
     try w.writeAll("],\"vsock\":");
     if (cfg.vsock) |v| {
         try w.print("{{\"cid\":{d},\"socket\":\"{s}\",\"id\":\"{s}\"}}", .{ v.cid, v.socket_path, v.id });
     } else {
         try w.writeAll("null");
     }
+    try w.writeAll(",\"payload\":{");
+    if (cfg.kernel) |k| {
+        try w.print("\"kernel\":\"{s}\"", .{k});
+        if (cfg.initramfs) |ir| try w.print(",\"initramfs\":\"{s}\"", .{ir});
+    }
     try w.print(
-        ",\"rng\":{{\"src\":\"{s}\"}},\"serial\":{{\"mode\":\"{s}\"}},\"console\":{{\"mode\":\"Off\"}},\"landlock_enable\":{},\"landlock_rules\":[",
+        "}},\"rng\":{{\"src\":\"{s}\"}},\"serial\":{{\"mode\":\"{s}\"}},\"console\":{{\"mode\":\"Off\"}},\"landlock_enable\":{},\"landlock_rules\":[",
         .{ cfg.rng_src orelse "/dev/urandom", if (cfg.serial_file != null) "File" else if (cfg.serial_enabled) "Tty" else "Null", cfg.landlock_enable },
     );
     for (cfg.landlock_rules.items, 0..) |r, i| {
@@ -334,6 +344,89 @@ fn buildConfigJson(alloc: std.mem.Allocator, cfg: *const CliConfig) ![]u8 {
     }
     try w.writeAll("]}");
     return out.toOwnedSlice();
+}
+
+const SnapCfgCpus = struct { boot_vcpus: ?u32 = null, max_vcpus: ?u32 = null };
+const SnapCfgMem = struct { size: ?u64 = null, shared: ?bool = null };
+const SnapCfgDisk = struct { path: []const u8, id: ?[]const u8 = null, serial: ?[]const u8 = null, readonly: ?bool = null, direct: ?bool = null };
+const SnapCfgVsock = struct { cid: u64, socket: []const u8, id: ?[]const u8 = null };
+const SnapCfgFs = struct { tag: []const u8, socket: []const u8 };
+const SnapCfgRng = struct { src: ?[]const u8 = null };
+const SnapCfgSerial = struct { mode: ?[]const u8 = null };
+const SnapCfgLlRule = struct { path: []const u8, access: ?[]const u8 = null };
+const SnapCfgDoc = struct {
+    cpus: ?SnapCfgCpus = null,
+    memory: ?SnapCfgMem = null,
+    disks: ?[]const SnapCfgDisk = null,
+    vsock: ?SnapCfgVsock = null,
+    fs: ?[]const SnapCfgFs = null,
+    rng: ?SnapCfgRng = null,
+    serial: ?SnapCfgSerial = null,
+    landlock_enable: ?bool = null,
+    landlock_rules: ?[]const SnapCfgLlRule = null,
+};
+
+fn loadRestoreConfigJson(alloc: std.mem.Allocator, rdir: []const u8, cfg: *CliConfig) void {
+    var pbuf: [256]u8 = undefined;
+    const cpath = std.fmt.bufPrint(&pbuf, "{s}/config.json", .{rdir}) catch return;
+    const f = std.fs.cwd().openFile(cpath, .{}) catch return;
+    defer f.close();
+    const raw = f.readToEndAlloc(alloc, 1024 * 1024) catch return;
+    const parsed = std.json.parseFromSlice(SnapCfgDoc, alloc, raw, .{ .ignore_unknown_fields = true }) catch return;
+    const doc = parsed.value;
+    if (doc.cpus) |c| {
+        if (c.boot_vcpus) |b| cfg.vcpus = std.math.clamp(b, 1, 32);
+        if (c.max_vcpus) |m| cfg.max_vcpus = std.math.clamp(@max(m, cfg.vcpus), 1, 32);
+    }
+    if (doc.memory) |m| {
+        if (m.size) |sz| if (sz >= 1024 * 1024) {
+            cfg.memory_mib = sz / (1024 * 1024);
+        };
+        if (m.shared) |sh| cfg.shared_memory = sh;
+    }
+    if (cfg.disks.items.len == 0) {
+        if (doc.disks) |ds| {
+            for (ds) |d| {
+                const did = d.id orelse "disk";
+                cfg.disks.append(.{
+                    .path = d.path,
+                    .id = did,
+                    .serial = d.serial orelse did,
+                    .readonly = d.readonly orelse false,
+                    .direct = d.direct orelse false,
+                }) catch {};
+            }
+        }
+    }
+    if (cfg.vsock == null) {
+        if (doc.vsock) |v| {
+            cfg.vsock = .{ .cid = v.cid, .socket_path = v.socket, .id = v.id orelse "cw-vsock" };
+        }
+    }
+    if (cfg.fs_devs.items.len == 0) {
+        if (doc.fs) |fs_list| {
+            for (fs_list) |fsi| {
+                cfg.fs_devs.append(.{ .tag = fsi.tag, .socket_path = fsi.socket }) catch {};
+            }
+        }
+    }
+    if (cfg.rng_src == null) {
+        if (doc.rng) |r| cfg.rng_src = r.src;
+    }
+    if (doc.serial) |s| {
+        if (s.mode) |m| {
+            if (std.mem.eql(u8, m, "Null") or std.mem.eql(u8, m, "Off")) cfg.serial_enabled = false;
+        }
+    }
+    if (doc.landlock_enable) |le| cfg.landlock_enable = le;
+    if (cfg.landlock_rules.items.len == 0) {
+        if (doc.landlock_rules) |rules| {
+            for (rules) |r| {
+                const acc = r.access orelse "ro";
+                cfg.landlock_rules.append(.{ .path = r.path, .allow_write = std.mem.eql(u8, acc, "rw") }) catch {};
+            }
+        }
+    }
 }
 
 const VcpuCtx = struct {
@@ -528,7 +621,12 @@ pub fn main() !void {
     var i: usize = 1;
     while (i < args.len) {
         const flag = args[i];
-        if (std.mem.eql(u8, flag, "--kernel") and i + 1 < args.len) {
+        if (std.mem.eql(u8, flag, "--version") or std.mem.eql(u8, flag, "-V")) {
+            _ = posix.write(1, "zig-hypervisor 0.1.0\n") catch {};
+            return;
+        } else if (std.mem.eql(u8, flag, "--event-monitor") and i + 1 < args.len) {
+            i += 2;
+        } else if (std.mem.eql(u8, flag, "--kernel") and i + 1 < args.len) {
             cfg.kernel = args[i + 1];
             i += 2;
         } else if (std.mem.eql(u8, flag, "--initramfs") and i + 1 < args.len) {
@@ -672,6 +770,10 @@ pub fn main() !void {
         if (it.next()) |asock| cfg.api_socket = asock;
     }
 
+    if (cfg.restore_dir) |rdir| {
+        loadRestoreConfigJson(std.heap.page_allocator, rdir, &cfg);
+    }
+
     const vm_fd: i32 = @intCast(try kvm.ioctl(kvm_fd, kvm.KVM_CREATE_VM, 0));
     defer posix.close(vm_fd);
 
@@ -681,13 +783,31 @@ pub fn main() !void {
 
     const ram_ptr: [*]u8 = blk: {
         if (cfg.restore_dir) |rdir| {
-            if (!cfg.shared_memory) {
-                var mp_buf: [256]u8 = undefined;
-                const mp = try std.fmt.bufPrint(&mp_buf, "{s}/memory-ranges", .{rdir});
+            var mp_buf: [256]u8 = undefined;
+            const mp = try std.fmt.bufPrint(&mp_buf, "{s}/memory-ranges", .{rdir});
+            if (!cfg.shared_memory or cfg.fs_devs.items.len == 0) {
                 break :blk if (cfg.restore_uffd)
                     try snap.mmapMemoryUffdOrCow(mp, mem_size)
                 else
                     try snap.mmapMemoryCow(mp, mem_size);
+            }
+            const mfd_r = linux.memfd_create("zig-guest-ram", linux.MFD.CLOEXEC);
+            if (linux.E.init(mfd_r) == .SUCCESS) {
+                memfd = @intCast(mfd_r);
+                try posix.ftruncate(memfd, mem_size);
+                const m = linux.mmap(null, @intCast(mem_size), linux.PROT.READ | linux.PROT.WRITE, .{ .TYPE = .SHARED }, memfd, 0);
+                if (linux.E.init(m) == .SUCCESS) {
+                    const p: [*]u8 = @ptrFromInt(m);
+                    const sfd = try posix.open(mp, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+                    defer posix.close(sfd);
+                    var off_c: u64 = 0;
+                    while (off_c < mem_size) {
+                        const n = try posix.pread(sfd, p[off_c..@intCast(mem_size)], off_c);
+                        if (n == 0) break;
+                        off_c += n;
+                    }
+                    break :blk p;
+                }
             }
         }
         if (cfg.memory_file) |mf| {
@@ -791,6 +911,9 @@ pub fn main() !void {
         entry_gpa = try pvh.loadPvhKernel(guest_mem, cfg.kernel.?, cfg.initramfs, cfg.cmdline);
     }
 
+    const config_json = try buildConfigJson(alloc, &cfg);
+    defer alloc.free(config_json);
+
     sec.applyProcessHardening();
     if (cfg.landlock_enable) {
         if (cfg.vsock) |vs| {
@@ -810,9 +933,6 @@ pub fn main() !void {
     var mmio_mu = std.Thread.Mutex{};
     var threads = std.ArrayList(std.Thread).init(alloc);
     defer threads.deinit();
-
-    const config_json = try buildConfigJson(alloc, &cfg);
-    defer alloc.free(config_json);
 
     const CbState = struct {
         mmio_mu: *std.Thread.Mutex,
