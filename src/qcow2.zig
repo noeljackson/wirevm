@@ -8,14 +8,18 @@ const QCOW2_OFFSET_MASK: u64 = 0x00ff_ffff_ffff_fe00;
 
 pub const Qcow2Image = struct {
     fd: i32,
+    backing_fd: i32 = -1,
     version: u32,
     cluster_bits: u32,
     cluster_size: u64,
     size: u64,
     l1_size: u32,
     l1_table_offset: u64,
+    refcount_table_offset: u64 = 0,
+    refcount_table_clusters: u32 = 0,
 
     pub fn probe(fd: i32) ?Qcow2Image {
+        @setRuntimeSafety(true);
         var hdr: [72]u8 = undefined;
         if ((posix.pread(fd, &hdr, 0) catch return null) < 72) return null;
         if (std.mem.readInt(u32, hdr[0..4], .big) != QCOW2_MAGIC) return null;
@@ -23,14 +27,26 @@ pub const Qcow2Image = struct {
         if (ver != 2 and ver != 3) return null;
         const cbits = std.mem.readInt(u32, hdr[20..24], .big);
         if (cbits < 9 or cbits > 21) return null;
+        var bfd: i32 = -1;
+        const backing_off = std.mem.readInt(u64, hdr[8..16], .big);
+        const backing_sz = std.mem.readInt(u32, hdr[16..20], .big);
+        if (backing_off != 0 and backing_sz > 0 and backing_sz < 256) {
+            var bpath: [256]u8 = undefined;
+            if ((posix.pread(fd, bpath[0..backing_sz], backing_off) catch 0) == backing_sz) {
+                bfd = posix.open(bpath[0..backing_sz], .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch -1;
+            }
+        }
         return .{
             .fd = fd,
+            .backing_fd = bfd,
             .version = ver,
             .cluster_bits = cbits,
             .cluster_size = @as(u64, 1) << @intCast(cbits),
             .size = std.mem.readInt(u64, hdr[24..32], .big),
             .l1_size = std.mem.readInt(u32, hdr[36..40], .big),
             .l1_table_offset = std.mem.readInt(u64, hdr[40..48], .big),
+            .refcount_table_offset = std.mem.readInt(u64, hdr[48..56], .big),
+            .refcount_table_clusters = std.mem.readInt(u32, hdr[56..60], .big),
         };
     }
 
@@ -46,6 +62,20 @@ pub const Qcow2Image = struct {
         return (posix.pwrite(self.fd, &b, off) catch return false) == 8;
     }
 
+    fn markRefcountOne(self: Qcow2Image, cluster_off: u64) void {
+        if (self.refcount_table_offset == 0 or self.refcount_table_clusters == 0) return;
+        const cidx = cluster_off / self.cluster_size;
+        const entries_per_block = self.cluster_size / 2; // 16-bit refcount_order=4
+        const rt_idx = cidx / entries_per_block;
+        const rb_idx = cidx % entries_per_block;
+        const max_rt = @as(u64, self.refcount_table_clusters) * (self.cluster_size / 8);
+        if (rt_idx >= max_rt) return;
+        const rb_off = self.readEntry(self.refcount_table_offset + rt_idx * 8) orelse return;
+        if (rb_off == 0) return;
+        var one_be: [2]u8 = .{ 0, 1 };
+        _ = posix.pwrite(self.fd, &one_be, rb_off + rb_idx * 2) catch {};
+    }
+
     fn allocCluster(self: Qcow2Image) ?u64 {
         const st = posix.fstat(self.fd) catch return null;
         const cur: u64 = if (st.size > 0) @intCast(st.size) else 0;
@@ -53,6 +83,7 @@ pub const Qcow2Image = struct {
         const aligned = (cur + mask) & ~mask;
         const z = [_]u8{0};
         if ((posix.pwrite(self.fd, &z, aligned + self.cluster_size - 1) catch return null) != 1) return null;
+        self.markRefcountOne(aligned);
         return aligned;
     }
 
@@ -82,7 +113,12 @@ pub const Qcow2Image = struct {
                 }
             }
             if (host_off == 0) {
-                @memset(dst[done .. done + chunk], 0);
+                if (self.backing_fd >= 0) {
+                    const nr = posix.pread(self.backing_fd, dst[done .. done + chunk], pos) catch 0;
+                    if (nr < chunk) @memset(dst[done + nr .. done + chunk], 0);
+                } else {
+                    @memset(dst[done .. done + chunk], 0);
+                }
             } else {
                 const nr = posix.pread(self.fd, dst[done .. done + chunk], host_off) catch return false;
                 if (nr < chunk) @memset(dst[done + nr .. done + chunk], 0);

@@ -11,6 +11,11 @@ const virtio_vsock = @import("virtio_vsock.zig");
 const virtio_fs = @import("virtio_fs.zig");
 const virtio_net = @import("virtio_net.zig");
 const qcow2 = @import("qcow2.zig");
+const uffd = @import("uffd.zig");
+const migration = @import("migration.zig");
+const pcie_vfio = @import("pcie_vfio.zig");
+const fdt = @import("fdt.zig");
+const arch_arm64 = @import("arch_arm64.zig");
 const snap = @import("snapshot.zig");
 const sec = @import("security.zig");
 const api = @import("api.zig");
@@ -26,6 +31,9 @@ const CliConfig = struct {
     memory_file: ?[]const u8 = null,
     prewarm_restore: bool = false,
     zygote_socket: ?[]const u8 = null,
+    receive_migration: ?[]const u8 = null,
+    vfio_device: ?[]const u8 = null,
+    jailer: ?sec.JailerConfig = null,
     restore_uffd: bool = false,
     serial_enabled: bool = true,
     serial_file: ?[]const u8 = null,
@@ -53,6 +61,7 @@ const MmioBus = struct {
     balloon: ?virtio.VirtioBalloon = null,
     console: ?virtio.VirtioConsole = null,
     net: ?virtio_net.VirtioNet = null,
+    pcie: pcie_vfio.PcieBus = pcie_vfio.PcieBus.init(),
     spare_disk_slots: u32 = 0,
 
     fn totalSlots(self: MmioBus) u32 {
@@ -68,6 +77,7 @@ const MmioBus = struct {
     }
 
     fn handleRead(self: *MmioBus, gpa: u64, len: u64) ?u64 {
+        if (self.pcie.handleEcamRead(gpa, len)) |v| return v;
         if (gpa < kvm.VIRTIO_MMIO_BASE_GPA) return null;
         const rel = gpa - kvm.VIRTIO_MMIO_BASE_GPA;
         const slot = rel / kvm.VIRTIO_MMIO_STRIDE;
@@ -102,6 +112,7 @@ const MmioBus = struct {
     }
 
     fn handleWrite(self: *MmioBus, vm_fd: i32, mem: kvm.GuestMem, gpa: u64, val: u32) void {
+        if (self.pcie.handleEcamWrite(gpa, 4, val)) return;
         if (gpa < kvm.VIRTIO_MMIO_BASE_GPA) return;
         const rel = gpa - kvm.VIRTIO_MMIO_BASE_GPA;
         const slot = rel / kvm.VIRTIO_MMIO_STRIDE;
@@ -730,6 +741,21 @@ pub fn main() !void {
         } else if (std.mem.eql(u8, flag, "--zygote") and i + 1 < args.len) {
             cfg.zygote_socket = args[i + 1];
             i += 2;
+        } else if (std.mem.eql(u8, flag, "--receive-migration") and i + 1 < args.len) {
+            cfg.receive_migration = args[i + 1];
+            i += 2;
+        } else if (std.mem.eql(u8, flag, "--device") and i + 1 < args.len) {
+            cfg.vfio_device = parseKvStr(args[i + 1], "path") orelse args[i + 1];
+            i += 2;
+        } else if (std.mem.eql(u8, flag, "--jailer") and i + 1 < args.len) {
+            const jspec = args[i + 1];
+            cfg.jailer = .{
+                .uid = @intCast(parseKvSizeMib(jspec, "uid") orelse 0),
+                .gid = @intCast(parseKvSizeMib(jspec, "gid") orelse 0),
+                .chroot_dir = parseKvStr(jspec, "chroot"),
+                .new_netns = parseKvBool(jspec, "netns", false),
+            };
+            i += 2;
         } else if (std.mem.eql(u8, flag, "--restore-uffd") and i + 1 < args.len) {
             const spec = args[i + 1];
             const url = parseKvStr(spec, "source_url") orelse spec;
@@ -757,7 +783,7 @@ pub fn main() !void {
         }
     }
 
-    if (cfg.kernel == null and cfg.restore_dir == null and !cfg.prewarm_restore and cfg.zygote_socket == null) {
+    if (cfg.kernel == null and cfg.restore_dir == null and !cfg.prewarm_restore and cfg.zygote_socket == null and cfg.receive_migration == null) {
         std.debug.print("usage: wirevm --kernel <vmlinux> [--initramfs <cpio.gz>] [--cpus boot=N,max=M] [--memory size=NM] [--disk ...] [--vsock ...] [--fs ...] [--net ...] [--rng ...] [--api-socket ...] [--restore ...] [--prewarm-restore] [--zygote <sock>]\n", .{});
         std.process.exit(2);
     }
@@ -889,6 +915,9 @@ pub fn main() !void {
         const slot = bus.totalSlots() - bus.spare_disk_slots;
         bus.net = try virtio_net.VirtioNet.open(ns, slot, kvm.VIRTIO_MMIO_BASE_IRQ + slot);
     }
+    if (cfg.vfio_device) |vpath| {
+        try bus.pcie.attachVfio(vm_fd, guest_mem, vpath);
+    }
 
     var api_listen_fd: i32 = -1;
     if (cfg.api_socket) |ap| {
@@ -902,6 +931,11 @@ pub fn main() !void {
 
     if (cfg.prewarm_restore) {
         is_restore = true;
+    } else if (cfg.receive_migration) |murl| {
+        is_restore = true;
+        num_vcpus = try migration.receiveMigrationTcp(std.heap.page_allocator, vm_fd, ram_ptr, mem_size, murl);
+        max_vcpus = @max(max_vcpus, num_vcpus);
+        bus.restoreFromSnapshot(vm_fd, guest_mem);
     } else if (cfg.restore_dir) |rdir| {
         is_restore = true;
         var sp_buf: [256]u8 = undefined;
@@ -918,7 +952,11 @@ pub fn main() !void {
     const config_json = try buildConfigJson(alloc, &cfg);
     defer alloc.free(config_json);
 
-    sec.applyProcessHardening();
+    if (cfg.jailer) |j| {
+        _ = sec.applyJailer(j);
+    } else {
+        sec.applyProcessHardening();
+    }
     if (cfg.landlock_enable) {
         if (cfg.vsock) |vs| {
             try cfg.landlock_rules.append(.{ .path = parentDirOf(vs.socket_path), .allow_write = true });
@@ -1074,4 +1112,8 @@ test {
     _ = serial;
     _ = virtio_net;
     _ = qcow2;
+    _ = uffd;
+    _ = pcie_vfio;
+    _ = fdt;
+    _ = arch_arm64;
 }

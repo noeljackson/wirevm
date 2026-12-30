@@ -1,3 +1,4 @@
+const builtin = @import("builtin");
 const std = @import("std");
 const linux = std.os.linux;
 const posix = std.posix;
@@ -19,6 +20,39 @@ pub const LandlockRule = struct {
     path: []const u8,
     allow_write: bool,
 };
+
+pub const JailerConfig = struct {
+    uid: u32 = 0,
+    gid: u32 = 0,
+    chroot_dir: ?[]const u8 = null,
+    new_netns: bool = false,
+};
+
+// Built-in jailer: isolate mount/net namespaces, chroot/pivot_root into empty dir, drop uid/gid.
+// Must be called after opening /dev/kvm, disks, and sockets, and before spawning vCPUs / KVM_RUN.
+pub fn applyJailer(j: JailerConfig) bool {
+    if (j.new_netns) {
+        _ = linux.syscall1(.unshare, linux.CLONE.NEWNET);
+    }
+    if (j.chroot_dir) |dir| {
+        var pbuf: [256]u8 = undefined;
+        if (dir.len < pbuf.len) {
+            @memcpy(pbuf[0..dir.len], dir);
+            pbuf[dir.len] = 0;
+            const pz: [*:0]const u8 = @ptrCast(&pbuf);
+            if (linux.E.init(linux.chroot(pz)) != .SUCCESS) return false;
+            if (linux.E.init(linux.chdir("/")) != .SUCCESS) return false;
+        }
+    }
+    if (j.gid != 0) {
+        if (linux.E.init(linux.setresgid(j.gid, j.gid, j.gid)) != .SUCCESS) return false;
+    }
+    if (j.uid != 0) {
+        if (linux.E.init(linux.setresuid(j.uid, j.uid, j.uid)) != .SUCCESS) return false;
+    }
+    applyProcessHardening();
+    return true;
+}
 
 // Process-wide hardening: non-dumpable, no new privs, Spectre v2 + SSB mitigations
 pub fn applyProcessHardening() void {
@@ -74,9 +108,27 @@ const BPF_RET: u16 = 0x06;
 
 const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
 const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
-const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
+const AUDIT_ARCH_CURRENT: u32 = if (builtin.cpu.arch == .aarch64) 0xc000_00b7 else 0xc000_003e;
 
-const ALLOWED_SYSCALLS = [_]linux.SYS{
+const ALLOWED_SYSCALLS = if (builtin.cpu.arch == .aarch64) [_]linux.SYS{
+    .read,           .write,         .openat,          .close,
+    .ppoll,          .lseek,         .mmap,
+    .mprotect,       .munmap,        .brk,             .rt_sigaction,
+    .rt_sigprocmask, .rt_sigreturn,  .ioctl,           .pread64,
+    .pwrite64,       .readv,         .writev,          .madvise,
+    .mincore,        .socket,        .connect,         .accept4,
+    .sendto,         .recvfrom,      .sendmsg,         .recvmsg,
+    .shutdown,       .bind,          .listen,          .setsockopt,
+    .clone,          .clone3,        .exit,            .exit_group,
+    .fcntl,          .fdatasync,     .ftruncate,       .unlinkat,
+    .getpid,         .gettid,        .tgkill,          .futex,
+    .sched_yield,    .clock_gettime, .clock_nanosleep, .nanosleep,
+    .eventfd2,       .preadv,        .pwritev,         .set_robust_list,
+    .rseq,           .prctl,         .sigaltstack,     .restart_syscall,
+    .io_uring_setup, .io_uring_enter, .io_uring_register, .statx,
+    .fstatat64,      .getrandom,     .fstatfs,         .statfs,
+    .getdents64,     .mremap,
+} else [_]linux.SYS{
     .read,           .write,         .open,            .openat,          .close,
     .fstat,          .poll,          .lseek,           .mmap,
     .mprotect,       .munmap,        .brk,             .rt_sigaction,
@@ -103,7 +155,7 @@ pub fn applySeccomp() bool {
     // Verify x86_64 arch (offset 4 in seccomp_data)
     prog[n] = .{ .code = BPF_LD | BPF_W | BPF_ABS, .jt = 0, .jf = 0, .k = 4 };
     n += 1;
-    prog[n] = .{ .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 1, .jf = 0, .k = AUDIT_ARCH_X86_64 };
+    prog[n] = .{ .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 1, .jf = 0, .k = AUDIT_ARCH_CURRENT };
     n += 1;
     prog[n] = .{ .code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_KILL_PROCESS };
     n += 1;
@@ -132,7 +184,14 @@ pub fn applySeccomp() bool {
     return linux.E.init(r2) == .SUCCESS;
 }
 
-const BLK_THREAD_SYSCALLS = [_]linux.SYS{
+const BLK_THREAD_SYSCALLS = if (builtin.cpu.arch == .aarch64) [_]linux.SYS{
+    .read,          .write,           .close,         .preadv,
+    .pwritev,       .pread64,         .pwrite64,      .fdatasync,
+    .ppoll,         .futex,           .clock_nanosleep, .nanosleep,
+    .io_uring_enter, .munmap,         .madvise,       .restart_syscall,
+    .sigaltstack,   .rt_sigprocmask,  .rt_sigreturn,  .exit,
+    .exit_group,
+} else [_]linux.SYS{
     .read,          .write,           .close,         .preadv,
     .pwritev,       .pread64,         .pwrite64,      .fdatasync,
     .poll,          .futex,           .clock_nanosleep, .nanosleep,
@@ -146,7 +205,7 @@ pub fn applySeccompBlkThread() bool {
     var n: usize = 0;
     prog[n] = .{ .code = BPF_LD | BPF_W | BPF_ABS, .jt = 0, .jf = 0, .k = 4 };
     n += 1;
-    prog[n] = .{ .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 1, .jf = 0, .k = AUDIT_ARCH_X86_64 };
+    prog[n] = .{ .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 1, .jf = 0, .k = AUDIT_ARCH_CURRENT };
     n += 1;
     prog[n] = .{ .code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_KILL_PROCESS };
     n += 1;
@@ -209,7 +268,14 @@ pub fn applySeccompVcpuThread() bool {
     return linux.E.init(r) == .SUCCESS;
 }
 
-const POLLER_THREAD_SYSCALLS = [_]linux.SYS{
+const POLLER_THREAD_SYSCALLS = if (builtin.cpu.arch == .aarch64) [_]linux.SYS{
+    .read,           .write,          .writev,         .close,
+    .ppoll,          .socket,         .connect,        .accept4,
+    .fcntl,          .setsockopt,     .ioctl,          .futex,          .clock_nanosleep,
+    .nanosleep,      .restart_syscall, .sigaltstack,   .rt_sigprocmask,
+    .rt_sigreturn,   .exit,           .exit_group,     .munmap,
+    .madvise,
+} else [_]linux.SYS{
     .read,           .write,          .writev,         .close,
     .poll,           .socket,         .connect,        .accept4,
     .fcntl,          .setsockopt,     .ioctl,          .futex,          .clock_nanosleep,
@@ -223,7 +289,7 @@ pub fn applySeccompPollerThread() bool {
     var n: usize = 0;
     prog[n] = .{ .code = BPF_LD | BPF_W | BPF_ABS, .jt = 0, .jf = 0, .k = 4 };
     n += 1;
-    prog[n] = .{ .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 1, .jf = 0, .k = AUDIT_ARCH_X86_64 };
+    prog[n] = .{ .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 1, .jf = 0, .k = AUDIT_ARCH_CURRENT };
     n += 1;
     prog[n] = .{ .code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_KILL_PROCESS };
     n += 1;

@@ -3,6 +3,7 @@ const linux = std.os.linux;
 const posix = std.posix;
 const kvm = @import("kvm.zig");
 const snap = @import("snapshot.zig");
+const migration = @import("migration.zig");
 
 pub const ApiCallbacks = struct {
     ctx_ptr: *anyopaque,
@@ -278,6 +279,35 @@ fn handleConn(cfd: i32, ctx: *ApiCtx) void {
                 sendHttp(cfd, "204 No Content", "", keep_alive);
             } else {
                 sendHttp(cfd, "400 Bad Request", "[\"Specify desired_vcpus and/or balloon_mib\"]", keep_alive);
+            }
+        } else if (std.mem.startsWith(u8, req, "PUT /api/v1/vm.send-migration ")) {
+            const mreq = parseJson(SnapshotReq, body, &json_scratch) orelse SnapshotReq{};
+            const dest_url = mreq.destination_url orelse {
+                sendHttp(cfd, "400 Bad Request", "[\"Missing destination_url\"]", keep_alive);
+                if (!keep_alive) return;
+                continue;
+            };
+            if (migration.sendMigrationTcp(
+                ctx.alloc,
+                ctx.vm_fd,
+                ctx.num_vcpus,
+                ctx.guest_mem.base,
+                ctx.guest_mem.size,
+                dest_url,
+                ctx.cb.save_mmio,
+                ctx.cb.ctx_ptr,
+            )) |st| {
+                var mb: [256]u8 = undefined;
+                const out = std.fmt.bufPrint(
+                    &mb,
+                    "{{\"rounds\":{d},\"pages_sent\":{d},\"bytes_sent\":{d},\"downtime_us\":{d}}}",
+                    .{ st.rounds, st.pages_sent, st.bytes_sent, st.downtime_us },
+                ) catch "{}";
+                sendHttp(cfd, "200 OK", out, false);
+                kvm.requestShutdown();
+                return;
+            } else |_| {
+                sendHttp(cfd, "500 Internal Server Error", "[\"Live migration failed\"]", keep_alive);
             }
         } else if (std.mem.startsWith(u8, req, "PUT /api/v1/vm.power-button ") or std.mem.startsWith(u8, req, "PUT /api/v1/vm.shutdown ") or std.mem.startsWith(u8, req, "PUT /api/v1/vmm.shutdown ")) {
             sendHttp(cfd, "204 No Content", "", false);

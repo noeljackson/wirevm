@@ -2,6 +2,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const posix = std.posix;
 const kvm = @import("kvm.zig");
+const uffd_mod = @import("uffd.zig");
 
 const ZHV4_MAGIC: [4]u8 = .{ 'Z', 'H', 'V', '4' };
 
@@ -90,6 +91,65 @@ var g_cached_mem_fd: i32 = -1;
 
 pub fn clearSnapSlots() void {
     g_snap_slots = .{SlotSnap{}} ** MAX_SNAP_SLOTS;
+}
+
+pub fn serializeStateToBuffer(out: *std.ArrayList(u8), vm_fd: i32, num_vcpus: u32) !void {
+    var hdr = VmStateHeader{ .num_vcpus = num_vcpus, .slots = g_snap_slots };
+    std.mem.writeInt(u32, hdr.irqchip_pic0[0..4], 0, .little);
+    _ = kvm.ioctlRaw(vm_fd, kvm.KVM_GET_IRQCHIP, @intFromPtr(&hdr.irqchip_pic0));
+    std.mem.writeInt(u32, hdr.irqchip_pic1[0..4], 1, .little);
+    _ = kvm.ioctlRaw(vm_fd, kvm.KVM_GET_IRQCHIP, @intFromPtr(&hdr.irqchip_pic1));
+    std.mem.writeInt(u32, hdr.irqchip_ioapic[0..4], 2, .little);
+    _ = kvm.ioctlRaw(vm_fd, kvm.KVM_GET_IRQCHIP, @intFromPtr(&hdr.irqchip_ioapic));
+    _ = kvm.ioctlRaw(vm_fd, kvm.KVM_GET_PIT2, @intFromPtr(&hdr.pit2));
+    _ = kvm.ioctlRaw(vm_fd, kvm.KVM_GET_CLOCK, @intFromPtr(&hdr.clock));
+    try out.appendSlice(std.mem.asBytes(&hdr));
+
+    for (0..num_vcpus) |i| {
+        const vfd = kvm.g_vcpu_fds[i].load(.acquire);
+        var vs = VcpuSnapshot{};
+        if (vfd >= 0) {
+            _ = kvm.ioctlRaw(vfd, kvm.KVM_GET_REGS, @intFromPtr(&vs.regs));
+            _ = kvm.ioctlRaw(vfd, kvm.KVM_GET_SREGS, @intFromPtr(&vs.sregs));
+            _ = kvm.ioctlRaw(vfd, kvm.KVM_GET_LAPIC, @intFromPtr(&vs.lapic));
+            _ = kvm.ioctlRaw(vfd, kvm.KVM_GET_XSAVE, @intFromPtr(&vs.xsave));
+            _ = kvm.ioctlRaw(vfd, kvm.KVM_GET_XCRS, @intFromPtr(&vs.xcrs));
+            _ = kvm.ioctlRaw(vfd, kvm.KVM_GET_MP_STATE, @intFromPtr(&vs.mp_state));
+            _ = kvm.ioctlRaw(vfd, kvm.KVM_GET_VCPU_EVENTS, @intFromPtr(&vs.vcpu_events));
+            _ = kvm.ioctlRaw(vfd, kvm.KVM_GET_DEBUGREGS, @intFromPtr(&vs.debugregs));
+            const tsc_r = kvm.ioctlRaw(vfd, kvm.KVM_GET_TSC_KHZ, 0);
+            if (tsc_r > 0) vs.tsc_khz = @intCast(tsc_r);
+            vs.cpuid.nent = 256;
+            if (kvm.ioctlRaw(vfd, kvm.KVM_GET_CPUID2, @intFromPtr(&vs.cpuid)) == 0) {
+                vs.has_cpuid = 1;
+            }
+            var msrs = KvmMsrsBuf{};
+            for (SAVED_MSRS, 0..) |idx, m| msrs.entries[m] = .{ .index = idx };
+            if (kvm.ioctlRaw(vfd, kvm.KVM_GET_MSRS, @intFromPtr(&msrs)) >= 0) {
+                for (0..SAVED_MSRS.len) |m| vs.msr_vals[m] = msrs.entries[m].data;
+            }
+        }
+        try out.appendSlice(std.mem.asBytes(&vs));
+    }
+}
+
+pub fn loadStateFromSlice(bytes: []const u8) !u32 {
+    @setRuntimeSafety(true);
+    if (bytes.len < @sizeOf(VmStateHeader)) return error.InvalidSnapshot;
+    const hdr = std.mem.bytesToValue(VmStateHeader, bytes[0..@sizeOf(VmStateHeader)]);
+    if (!std.mem.eql(u8, &hdr.magic, &ZHV4_MAGIC)) return error.InvalidSnapshot;
+    const n = hdr.num_vcpus;
+    if (n == 0 or n > kvm.MAX_VCPUS) return error.InvalidSnapshot;
+    const expected = @sizeOf(VmStateHeader) + @as(usize, n) * @sizeOf(VcpuSnapshot);
+    if (bytes.len < expected) return error.InvalidSnapshot;
+    g_loaded.hdr = hdr;
+    g_snap_slots = hdr.slots;
+    for (0..n) |i| {
+        const off = @sizeOf(VmStateHeader) + i * @sizeOf(VcpuSnapshot);
+        g_loaded.vcpus[i] = std.mem.bytesToValue(VcpuSnapshot, bytes[off .. off + @sizeOf(VcpuSnapshot)]);
+    }
+    g_loaded.loaded = true;
+    return n;
 }
 
 pub fn saveStateFile(vm_fd: i32, num_vcpus: u32, path: []const u8) !void {
@@ -429,13 +489,10 @@ pub fn zygoteWaitAndFork(zygote_sock: []const u8, out_buf: []u8) !usize {
     }
 }
 
-// userfaultfd lazy-fetch restore with graceful CoW MAP_PRIVATE fallback
+// Real userfaultfd lazy-fetch pager with graceful CoW MAP_PRIVATE fallback
 pub fn mmapMemoryUffdOrCow(path: []const u8, ram_size: u64) ![*]u8 {
-    const uffd = linux.syscall1(.userfaultfd, @as(usize, @bitCast(@as(isize, @intCast(@as(u32, @bitCast(posix.O{ .CLOEXEC = true })))))));
-    if (linux.E.init(uffd) == .SUCCESS) {
-        // Close probe fd and fall back to CoW if host lacks userfaultfd handler thread;
-        // keeps --restore-uffd CLI parity with graceful degradation in unprivileged VMs.
-        posix.close(@intCast(uffd));
+    if (uffd_mod.UffdPager.start(std.heap.page_allocator, path, ram_size)) |res| {
+        return res.ram;
     }
     return mmapMemoryCow(path, ram_size);
 }

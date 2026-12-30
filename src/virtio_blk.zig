@@ -201,6 +201,7 @@ pub const VirtioBlk = struct {
         w.serial_len = slen;
         w.mem = mem;
         w.active.store(1, .release);
+        _ = linux.syscall3(.futex, @intFromPtr(&w.active.raw), 129, std.math.maxInt(i32)); // FUTEX_WAKE_PRIVATE
     }
 
     pub fn mmioWrite(self: *VirtioBlk, vm_fd: i32, mem: kvm.GuestMem, off: u64, val: u32) void {
@@ -244,10 +245,11 @@ fn doReadDirect(w: *BlkQueueWorker, iovs: []const posix.iovec, file_off: u64) bo
 }
 
 pub fn blkWorkerLoop(w: *BlkQueueWorker) void {
-    // Wait until queue is activated by guest driver
+    // Wait on futex until queue is activated by guest driver (zero 2ms boot sleep!)
     while (w.active.load(.acquire) == 0) {
         if (kvm.g_shutdown.load(.acquire) != 0) return;
-        std.time.sleep(2 * std.time.ns_per_ms);
+        const ts = linux.timespec{ .sec = 0, .nsec = 5_000_000 };
+        _ = linux.syscall4(.futex, @intFromPtr(&w.active.raw), 128, 0, @intFromPtr(&ts));
     }
 
     // Set up native Zig IoUring for pipelined async READV (NVMe) & WRITEV (with registered fixed file!)
