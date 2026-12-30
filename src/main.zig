@@ -562,6 +562,10 @@ fn vsockPollerLoop(ctx: PollerCtx) void {
         var nfds: usize = 0;
         ctx.mmio_mu.lock();
         if (ctx.mmio.vsock) |*vs| {
+            if (vs.listen_fd >= 0 and nfds < 64) {
+                pfds[nfds] = .{ .fd = vs.listen_fd, .events = posix.POLL.IN, .revents = 0 };
+                nfds += 1;
+            }
             if (vs.tx_kick_fd >= 0 and nfds < 64) {
                 pfds[nfds] = .{ .fd = vs.tx_kick_fd, .events = posix.POLL.IN, .revents = 0 };
                 nfds += 1;

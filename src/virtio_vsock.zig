@@ -42,7 +42,7 @@ const VsockConn = struct {
     host_port: u32,
     fwd_cnt: u32 = 0,
     last_credit_sent: u32 = 0,
-    peer_closed: bool = false,
+    pending_host_ok: bool = false,
 };
 
 pub const VirtioVsock = struct {
@@ -53,10 +53,25 @@ pub const VirtioVsock = struct {
     cid: u64,
     socket_path: []const u8,
     id: []const u8,
+    listen_fd: i32 = -1,
+    next_host_port: u32 = 10000,
     tx_kick_fd: i32 = -1,
     conns: std.ArrayList(VsockConn),
 
     pub fn init(alloc: std.mem.Allocator, spec: VsockSpec, slot: u32, irq: u32) VirtioVsock {
+        var lfd: i32 = -1;
+        posix.unlink(spec.socket_path) catch {};
+        if (posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC, 0)) |fd| {
+            var addr: posix.sockaddr.un = .{ .family = posix.AF.UNIX, .path = .{0} ** 108 };
+            if (spec.socket_path.len < addr.path.len) {
+                @memcpy(addr.path[0..spec.socket_path.len], spec.socket_path);
+                if (posix.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un))) |_| {
+                    if (posix.listen(fd, 32)) |_| {
+                        lfd = fd;
+                    } else |_| posix.close(fd);
+                } else |_| posix.close(fd);
+            } else posix.close(fd);
+        } else |_| {}
         return .{
             .alloc = alloc,
             .slot = slot,
@@ -65,6 +80,7 @@ pub const VirtioVsock = struct {
             .cid = spec.cid,
             .socket_path = spec.socket_path,
             .id = spec.id,
+            .listen_fd = lfd,
             .conns = std.ArrayList(VsockConn).init(alloc),
         };
     }
@@ -221,6 +237,16 @@ pub const VirtioVsock = struct {
                         .fwd_cnt = 0,
                     }, &.{});
                 }
+            } else if (hdr.op == VSOCK_OP_RESPONSE) {
+                // Guest accepted a host-initiated CONNECT <port>\n
+                if (self.findConn(hdr.src_port, hdr.dst_port)) |conn| {
+                    if (conn.pending_host_ok) {
+                        conn.pending_host_ok = false;
+                        var ok_buf: [32]u8 = undefined;
+                        const ok_msg = std.fmt.bufPrint(&ok_buf, "OK {d}\n", .{conn.host_port}) catch "OK 0\n";
+                        _ = posix.write(conn.fd, ok_msg) catch {};
+                    }
+                }
             } else if (hdr.op == VSOCK_OP_RW) {
                 if (self.findConn(hdr.src_port, hdr.dst_port)) |conn| {
                     var iovs: [64]posix.iovec_const = undefined;
@@ -321,6 +347,45 @@ pub const VirtioVsock = struct {
     }
 
     pub fn pollHost(self: *VirtioVsock, vm_fd: i32, mem: kvm.GuestMem) void {
+        if (self.listen_fd >= 0) {
+            while (true) {
+                const cfd = posix.accept(self.listen_fd, null, null, posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC) catch break;
+                var line: [64]u8 = undefined;
+                var p = [_]posix.pollfd{.{ .fd = cfd, .events = posix.POLL.IN, .revents = 0 }};
+                _ = posix.poll(&p, 200) catch 0;
+                const rn = posix.read(cfd, &line) catch 0;
+                if (rn > 8 and std.mem.startsWith(u8, line[0..rn], "CONNECT ")) {
+                    const trimmed = std.mem.trim(u8, line[8..rn], " \t\r\n");
+                    if (std.fmt.parseInt(u32, trimmed, 10)) |gport| {
+                        const hport = self.next_host_port;
+                        self.next_host_port +%= 1;
+                        self.conns.append(.{
+                            .fd = cfd,
+                            .guest_port = gport,
+                            .host_port = hport,
+                            .pending_host_ok = true,
+                        }) catch {
+                            posix.close(cfd);
+                            continue;
+                        };
+                        _ = self.sendRxPacket(vm_fd, mem, .{
+                            .src_cid = VSOCK_HOST_CID,
+                            .dst_cid = self.cid,
+                            .src_port = hport,
+                            .dst_port = gport,
+                            .len = 0,
+                            .sock_type = VSOCK_TYPE_STREAM,
+                            .op = VSOCK_OP_REQUEST,
+                            .flags = 0,
+                            .buf_alloc = VSOCK_BUF_ALLOC,
+                            .fwd_cnt = 0,
+                        }, &.{});
+                        continue;
+                    } else |_| {}
+                }
+                posix.close(cfd);
+            }
+        }
         if (self.tx_kick_fd >= 0) {
             var cnt: u64 = 0;
             if ((posix.read(self.tx_kick_fd, std.mem.asBytes(&cnt)) catch 0) > 0) {
@@ -331,6 +396,10 @@ pub const VirtioVsock = struct {
         var i: usize = 0;
         while (i < self.conns.items.len) {
             const c = &self.conns.items[i];
+            if (c.pending_host_ok) {
+                i += 1;
+                continue;
+            }
             const n = posix.read(c.fd, &rx_buf) catch |err| switch (err) {
                 error.WouldBlock => {
                     i += 1;

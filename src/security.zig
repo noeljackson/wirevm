@@ -211,8 +211,8 @@ pub fn applySeccompVcpuThread() bool {
 
 const POLLER_THREAD_SYSCALLS = [_]linux.SYS{
     .read,           .write,          .writev,         .close,
-    .poll,           .socket,         .connect,        .fcntl,
-    .setsockopt,     .ioctl,          .futex,          .clock_nanosleep,
+    .poll,           .socket,         .connect,        .accept4,
+    .fcntl,          .setsockopt,     .ioctl,          .futex,          .clock_nanosleep,
     .nanosleep,      .restart_syscall, .sigaltstack,   .rt_sigprocmask,
     .rt_sigreturn,   .exit,           .exit_group,     .munmap,
     .madvise,
