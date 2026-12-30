@@ -626,7 +626,7 @@ pub fn main() !void {
     while (i < args.len) {
         const flag = args[i];
         if (std.mem.eql(u8, flag, "--version") or std.mem.eql(u8, flag, "-V")) {
-            _ = posix.write(1, "zig-hypervisor 0.1.0\n") catch {};
+            _ = posix.write(1, "wirevm 0.1.0\n") catch {};
             return;
         } else if (std.mem.eql(u8, flag, "--event-monitor") and i + 1 < args.len) {
             i += 2;
@@ -758,7 +758,7 @@ pub fn main() !void {
     }
 
     if (cfg.kernel == null and cfg.restore_dir == null and !cfg.prewarm_restore and cfg.zygote_socket == null) {
-        std.debug.print("usage: zig-hypervisor --kernel <vmlinux> [--initramfs <cpio.gz>] [--cpus boot=N,max=M] [--memory size=NM] [--disk ...] [--vsock ...] [--fs ...] [--net ...] [--rng ...] [--api-socket ...] [--restore ...] [--prewarm-restore] [--zygote <sock>]\n", .{});
+        std.debug.print("usage: wirevm --kernel <vmlinux> [--initramfs <cpio.gz>] [--cpus boot=N,max=M] [--memory size=NM] [--disk ...] [--vsock ...] [--fs ...] [--net ...] [--rng ...] [--api-socket ...] [--restore ...] [--prewarm-restore] [--zygote <sock>]\n", .{});
         std.process.exit(2);
     }
 
@@ -795,7 +795,7 @@ pub fn main() !void {
                 else
                     try snap.mmapMemoryCow(mp, mem_size);
             }
-            const mfd_r = linux.memfd_create("zig-guest-ram", linux.MFD.CLOEXEC);
+            const mfd_r = linux.memfd_create("wirevm-guest-ram", linux.MFD.CLOEXEC);
             if (linux.E.init(mfd_r) == .SUCCESS) {
                 memfd = @intCast(mfd_r);
                 try posix.ftruncate(memfd, mem_size);
@@ -821,7 +821,7 @@ pub fn main() !void {
             if (linux.E.init(m) == .SUCCESS) break :blk @ptrFromInt(m);
         }
         if (cfg.shared_memory) {
-            const mfd_r = linux.memfd_create("zig-guest-ram", linux.MFD.CLOEXEC);
+            const mfd_r = linux.memfd_create("wirevm-guest-ram", linux.MFD.CLOEXEC);
             if (linux.E.init(mfd_r) == .SUCCESS) {
                 memfd = @intCast(mfd_r);
                 try posix.ftruncate(memfd, mem_size);

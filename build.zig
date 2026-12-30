@@ -12,7 +12,7 @@ pub fn build(b: *std.Build) void {
     });
 
     const exe = b.addExecutable(.{
-        .name = "zig-hypervisor",
+        .name = "wirevm",
         .root_module = exe_mod,
     });
     if (optimize == .ReleaseFast) {
@@ -24,6 +24,6 @@ pub fn build(b: *std.Build) void {
         .root_module = exe_mod,
     });
     const run_tests = b.addRunArtifact(tests);
-    const test_step = b.step("test", "Run zig-hypervisor unit tests");
+    const test_step = b.step("test", "Run wirevm unit tests");
     test_step.dependOn(&run_tests.step);
 }

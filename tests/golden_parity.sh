@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ZHV="/workspace/zig-hypervisor/zig-out/bin/zig-hypervisor"
+ZHV="/workspace/zig-hypervisor/zig-out/bin/wirevm"
 BHV="/workspace/zig-hypervisor/.test-artifacts/blood-hypervisor"
 CH="/workspace/zig-hypervisor/.test-artifacts/cloud-hypervisor"
 KERNEL="/workspace/zig-hypervisor/.test-artifacts/vmlinux-7.4"

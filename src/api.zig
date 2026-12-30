@@ -132,7 +132,7 @@ fn handleConn(cfd: i32, ctx: *ApiCtx) void {
 
         if (std.mem.startsWith(u8, req, "GET /api/v1/vmm.ping ")) {
             var b: [128]u8 = undefined;
-            const out = std.fmt.bufPrint(&b, "{{\"version\":\"zig-hypervisor 0.1.0\",\"pid\":{d}}}", .{linux.getpid()}) catch "{}";
+            const out = std.fmt.bufPrint(&b, "{{\"version\":\"wirevm 0.1.0\",\"pid\":{d}}}", .{linux.getpid()}) catch "{}";
             sendHttp(cfd, "200 OK", out, keep_alive);
         } else if (std.mem.startsWith(u8, req, "GET /api/v1/vm.info ")) {
             var b: [256]u8 = undefined;
