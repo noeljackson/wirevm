@@ -13,6 +13,7 @@ pub const VIRTIO_ID_CONSOLE: u32 = 3;
 pub const VIRTIO_ID_RNG: u32 = 4;
 pub const VIRTIO_ID_BALLOON: u32 = 5;
 pub const VIRTIO_ID_VSOCK: u32 = 19;
+pub const VIRTIO_ID_MEM: u32 = 24;
 
 pub const REG_MAGIC: u64 = 0x000;
 pub const REG_VERSION: u64 = 0x004;
@@ -155,6 +156,11 @@ pub const VirtioMmioState = struct {
 
     pub fn raiseIrq(self: *VirtioMmioState, vm_fd: i32) void {
         self.interrupt_status |= 1;
+        if (vm_fd >= 0) kvm.raiseIrqPulse(vm_fd, self.irq);
+    }
+
+    pub fn raiseConfigIrq(self: *VirtioMmioState, vm_fd: i32) void {
+        self.interrupt_status |= 2;
         if (vm_fd >= 0) kvm.raiseIrqPulse(vm_fd, self.irq);
     }
 
@@ -384,3 +390,192 @@ pub const VirtioConsole = struct {
         }
     }
 };
+
+/// Virtio 1.2 `virtio-mem` device (device ID 24) for live guest RAM hotplug/unplug
+/// (`--memory size=...,hotplug_method=virtio-mem,hotplug_size=...` + `PUT /api/v1/vm.resize`).
+pub const VirtioMem = struct {
+    pub const BLOCK_SIZE: u64 = 2 * 1024 * 1024; // 2 MiB blocks
+    const REQ_PLUG: u16 = 0;
+    const REQ_UNPLUG: u16 = 1;
+    const REQ_UNPLUG_ALL: u16 = 2;
+    const REQ_STATE: u16 = 3;
+    const RESP_ACK: u16 = 0;
+    const RESP_NACK: u16 = 1;
+    const RESP_ERROR: u16 = 3;
+    const STATE_PLUGGED: u16 = 0;
+    const STATE_UNPLUGGED: u16 = 1;
+    const STATE_MIXED: u16 = 2;
+
+    mmio: VirtioMmioState,
+    queues: [1]VirtQueue,
+    region_gpa: u64,
+    region_size: u64,
+    host_base: [*]u8,
+    plugged_size: u64 = 0,
+    requested_size: u64 = 0,
+    plugged_bits: []u8, // 1 bit per 2 MiB block
+
+    pub fn init(alloc: std.mem.Allocator, irq: u32, vm_fd: i32, slot: u32, region_gpa: u64, region_size: u64) !VirtioMem {
+        const aligned_size = region_size & ~(BLOCK_SIZE - 1);
+        if (aligned_size == 0) return error.InvalidSize;
+        const m = linux.mmap(null, @intCast(aligned_size), linux.PROT.READ | linux.PROT.WRITE, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        if (linux.E.init(m) != .SUCCESS) return error.OutOfMemory;
+        const host_base: [*]u8 = @ptrFromInt(m);
+        _ = linux.madvise(host_base, @intCast(aligned_size), linux.MADV.DONTNEED);
+
+        if (vm_fd >= 0) {
+            var reg = kvm.KvmUserspaceMemoryRegion{
+                .slot = slot,
+                .flags = 0,
+                .guest_phys_addr = region_gpa,
+                .memory_size = aligned_size,
+                .userspace_addr = m,
+            };
+            _ = try kvm.ioctl(vm_fd, kvm.KVM_SET_USER_MEMORY_REGION, @intFromPtr(&reg));
+        }
+
+        const nblocks: usize = @intCast(aligned_size / BLOCK_SIZE);
+        const nbytes = (nblocks + 7) / 8;
+        const bits = try alloc.alloc(u8, nbytes);
+        @memset(bits, 0);
+
+        return .{
+            .mmio = VirtioMmioState.init(VIRTIO_ID_MEM, irq, 0),
+            .queues = .{VirtQueue.init(128)},
+            .region_gpa = region_gpa,
+            .region_size = aligned_size,
+            .host_base = host_base,
+            .plugged_bits = bits,
+        };
+    }
+
+    fn isPlugged(self: VirtioMem, blk: usize) bool {
+        return (self.plugged_bits[blk / 8] & (@as(u8, 1) << @intCast(blk % 8))) != 0;
+    }
+
+    fn setPlugged(self: *VirtioMem, blk: usize, plugged: bool) void {
+        const mask: u8 = @as(u8, 1) << @intCast(blk % 8);
+        const was = (self.plugged_bits[blk / 8] & mask) != 0;
+        if (plugged and !was) {
+            self.plugged_bits[blk / 8] |= mask;
+            self.plugged_size += BLOCK_SIZE;
+        } else if (!plugged and was) {
+            self.plugged_bits[blk / 8] &= ~mask;
+            self.plugged_size -= BLOCK_SIZE;
+        }
+    }
+
+    pub fn setRequestedSize(self: *VirtioMem, vm_fd: i32, requested_bytes: u64) bool {
+        const aligned = (requested_bytes + BLOCK_SIZE - 1) & ~(BLOCK_SIZE - 1);
+        if (aligned > self.region_size) return false;
+        self.requested_size = aligned;
+        self.mmio.config_gen +%= 1;
+        self.mmio.raiseConfigIrq(vm_fd);
+        return true;
+    }
+
+    pub fn mmioRead(self: VirtioMem, off: u64, len: u64) u64 {
+        if (off >= REG_CONFIG_BASE) {
+            const rel = off - REG_CONFIG_BASE;
+            var cfg: [56]u8 = .{0} ** 56;
+            std.mem.writeInt(u64, cfg[0..8], BLOCK_SIZE, .little);
+            std.mem.writeInt(u16, cfg[8..10], 0, .little); // node_id
+            std.mem.writeInt(u64, cfg[16..24], self.region_gpa, .little);
+            std.mem.writeInt(u64, cfg[24..32], self.region_size, .little);
+            std.mem.writeInt(u64, cfg[32..40], self.region_size, .little); // usable_region_size
+            std.mem.writeInt(u64, cfg[40..48], self.plugged_size, .little);
+            std.mem.writeInt(u64, cfg[48..56], self.requested_size, .little);
+            var out: u64 = 0;
+            for (0..@min(len, 8)) |i| {
+                if (rel + i < cfg.len) out |= @as(u64, cfg[@intCast(rel + i)]) << @intCast(i * 8);
+            }
+            return out;
+        }
+        return self.mmio.readReg(off, &self.queues);
+    }
+
+    pub fn mmioWrite(self: *VirtioMem, vm_fd: i32, mem: kvm.GuestMem, off: u64, val: u32) void {
+        if (off >= REG_CONFIG_BASE) return;
+        if (self.mmio.writeReg(off, val, &self.queues)) |qidx| {
+            if (qidx != 0) return;
+            var did = false;
+            while (self.queues[0].popAvail(mem)) |head| {
+                var resp_type: u16 = RESP_ERROR;
+                var resp_state: u16 = 0;
+                const d_req = self.queues[0].readDesc(mem, head) orelse {
+                    self.queues[0].pushUsed(mem, head, 0);
+                    continue;
+                };
+                if (d_req.len >= 24) {
+                    if (mem.slice(d_req.addr, 24)) |rb| {
+                        const rtype = std.mem.readInt(u16, rb[0..2], .little);
+                        const raddr = std.mem.readInt(u64, rb[8..16], .little);
+                        const nb_blocks = std.mem.readInt(u16, rb[16..18], .little);
+                        if (rtype == REQ_UNPLUG_ALL) {
+                            _ = linux.madvise(self.host_base, @intCast(self.region_size), linux.MADV.DONTNEED);
+                            @memset(self.plugged_bits, 0);
+                            self.plugged_size = 0;
+                            resp_type = RESP_ACK;
+                        } else if (raddr >= self.region_gpa and ((raddr - self.region_gpa) % BLOCK_SIZE) == 0) {
+                            const start_blk: usize = @intCast((raddr - self.region_gpa) / BLOCK_SIZE);
+                            const end_blk = start_blk + nb_blocks;
+                            const total_blks: usize = @intCast(self.region_size / BLOCK_SIZE);
+                            if (end_blk <= total_blks and nb_blocks > 0) {
+                                if (rtype == REQ_PLUG) {
+                                    if (self.plugged_size + @as(u64, nb_blocks) * BLOCK_SIZE <= self.requested_size) {
+                                        for (start_blk..end_blk) |b| self.setPlugged(b, true);
+                                        resp_type = RESP_ACK;
+                                    } else {
+                                        resp_type = RESP_NACK;
+                                    }
+                                } else if (rtype == REQ_UNPLUG) {
+                                    for (start_blk..end_blk) |b| self.setPlugged(b, false);
+                                    const moff = start_blk * BLOCK_SIZE;
+                                    _ = linux.madvise(self.host_base + moff, @intCast(@as(u64, nb_blocks) * BLOCK_SIZE), linux.MADV.DONTNEED);
+                                    resp_type = RESP_ACK;
+                                } else if (rtype == REQ_STATE) {
+                                    var saw_p = false;
+                                    var saw_u = false;
+                                    for (start_blk..end_blk) |b| {
+                                        if (self.isPlugged(b)) saw_p = true else saw_u = true;
+                                    }
+                                    resp_state = if (saw_p and saw_u) STATE_MIXED else if (saw_p) STATE_PLUGGED else STATE_UNPLUGGED;
+                                    resp_type = RESP_ACK;
+                                }
+                            }
+                        }
+                    }
+                }
+                var used: u32 = 0;
+                if ((d_req.flags & VRING_DESC_F_NEXT) != 0) {
+                    if (self.queues[0].readDesc(mem, d_req.next)) |d_resp| {
+                        if (d_resp.len >= 16) {
+                            if (mem.slice(d_resp.addr, 16)) |out| {
+                                @memset(out, 0);
+                                std.mem.writeInt(u16, out[0..2], resp_type, .little);
+                                std.mem.writeInt(u16, out[8..10], resp_state, .little);
+                                used = 16;
+                            }
+                        }
+                    }
+                }
+                self.queues[0].pushUsed(mem, head, used);
+                did = true;
+            }
+            if (did) self.mmio.raiseIrq(vm_fd);
+        }
+    }
+};
+
+test "VirtioMem config layout and requested_size clamping" {
+    var vm = try VirtioMem.init(std.testing.allocator, 10, -1, 5, 0x1_0000_0000, 16 * 1024 * 1024);
+    defer std.testing.allocator.free(vm.plugged_bits);
+    defer _ = linux.munmap(vm.host_base, @intCast(vm.region_size));
+
+    try std.testing.expectEqual(@as(u64, VirtioMem.BLOCK_SIZE), vm.mmioRead(REG_CONFIG_BASE + 0, 8));
+    try std.testing.expectEqual(@as(u64, 0x1_0000_0000), vm.mmioRead(REG_CONFIG_BASE + 16, 8));
+    try std.testing.expectEqual(@as(u64, 16 * 1024 * 1024), vm.mmioRead(REG_CONFIG_BASE + 24, 8));
+    try std.testing.expect(vm.setRequestedSize(-1, 6 * 1024 * 1024));
+    try std.testing.expectEqual(@as(u64, 6 * 1024 * 1024), vm.mmioRead(REG_CONFIG_BASE + 48, 8));
+    try std.testing.expect(!vm.setRequestedSize(-1, 32 * 1024 * 1024));
+}

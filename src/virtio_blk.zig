@@ -11,6 +11,7 @@ const VIRTIO_BLK_F_SEG_MAX: u64 = 1 << 2;
 const VIRTIO_BLK_F_RO: u64 = 1 << 5;
 const VIRTIO_BLK_F_FLUSH: u64 = 1 << 9;
 const VIRTIO_BLK_F_MQ: u64 = 1 << 12;
+const VIRTIO_BLK_F_DISCARD: u64 = 1 << 13;
 const VIRTIO_RING_F_INDIRECT_DESC: u64 = 1 << 28;
 const VIRTIO_RING_F_EVENT_IDX: u64 = 1 << 29;
 
@@ -18,10 +19,70 @@ const VIRTIO_BLK_T_IN: u32 = 0;
 const VIRTIO_BLK_T_OUT: u32 = 1;
 const VIRTIO_BLK_T_FLUSH: u32 = 4;
 const VIRTIO_BLK_T_GET_ID: u32 = 8;
+const VIRTIO_BLK_T_DISCARD: u32 = 11;
+
+const FALLOC_FL_KEEP_SIZE: i32 = 0x01;
+const FALLOC_FL_PUNCH_HOLE: i32 = 0x02;
+const BLKDISCARD: u32 = 0x1277;
 
 const VIRTIO_BLK_S_OK: u8 = 0;
 const VIRTIO_BLK_S_IOERR: u8 = 1;
 const VIRTIO_BLK_S_UNSUPP: u8 = 2;
+
+pub const TokenBucket = struct {
+    size: u64 = 0, // tokens per refill_ms (0 = unlimited)
+    burst: u64 = 0,
+    refill_ms: u64 = 1000,
+    tokens: u64 = 0,
+    last_ns: i128 = 0,
+
+    pub fn init(size: u64, burst: u64, refill_ms: u64) TokenBucket {
+        const rms = if (refill_ms == 0) 1000 else refill_ms;
+        return .{
+            .size = size,
+            .burst = @max(size, burst),
+            .refill_ms = rms,
+            .tokens = @max(size, burst),
+            .last_ns = std.time.nanoTimestamp(),
+        };
+    }
+
+    pub fn consume(self: *TokenBucket, amount: u64) void {
+        if (self.size == 0 or amount == 0) return;
+        const cap = @max(self.size, self.burst);
+        while (true) {
+            const now = std.time.nanoTimestamp();
+            if (now > self.last_ns) {
+                const elapsed_ns: u128 = @intCast(now - self.last_ns);
+                const refill_ns: u128 = @as(u128, self.refill_ms) * 1_000_000;
+                const add: u64 = @intCast(@min(@as(u128, cap), (elapsed_ns * @as(u128, self.size)) / refill_ns));
+                if (add > 0) {
+                    self.tokens = @min(cap, self.tokens + add);
+                    self.last_ns = now;
+                }
+            }
+            if (self.tokens >= amount) {
+                self.tokens -= amount;
+                return;
+            }
+            const deficit = amount - self.tokens;
+            const wait_ns: u64 = @intCast(@min(
+                @as(u128, 50_000_000),
+                (@as(u128, deficit) * @as(u128, self.refill_ms) * 1_000_000 + self.size - 1) / @as(u128, self.size),
+            ));
+            std.time.sleep(@max(wait_ns, 50_000));
+        }
+    }
+};
+
+pub const DiskRateLimit = struct {
+    bw_size: u64 = 0,
+    bw_burst: u64 = 0,
+    bw_refill_ms: u64 = 1000,
+    ops_size: u64 = 0,
+    ops_burst: u64 = 0,
+    ops_refill_ms: u64 = 1000,
+};
 
 pub const DiskSpec = struct {
     path: []const u8,
@@ -29,6 +90,8 @@ pub const DiskSpec = struct {
     serial: []const u8,
     readonly: bool = false,
     direct: bool = false,
+    sparse: bool = true,
+    rate_limit: DiskRateLimit = .{},
 };
 
 pub const BlkQueueWorker = struct {
@@ -42,6 +105,8 @@ pub const BlkQueueWorker = struct {
     qcow2_img: ?qcow2.Qcow2Image = null,
     readonly: bool = false,
     disk_size: u64 = 0,
+    bw_bucket: TokenBucket = .{},
+    ops_bucket: TokenBucket = .{},
     mmap_ptr: ?[*]align(4096) const u8 = null,
     mmap_len: usize = 0,
     desc_gpa: u64 = 0,
@@ -84,12 +149,14 @@ pub const VirtioBlk = struct {
             VIRTIO_BLK_F_MQ |
             VIRTIO_RING_F_INDIRECT_DESC |
             VIRTIO_RING_F_EVENT_IDX |
-            (if (spec.readonly) VIRTIO_BLK_F_RO else 0);
+            (if (spec.readonly) VIRTIO_BLK_F_RO else if (spec.sparse) VIRTIO_BLK_F_DISCARD else 0);
 
+        const bw_tb = TokenBucket.init(spec.rate_limit.bw_size, spec.rate_limit.bw_burst, spec.rate_limit.bw_refill_ms);
+        const ops_tb = TokenBucket.init(spec.rate_limit.ops_size, spec.rate_limit.ops_burst, spec.rate_limit.ops_refill_ms);
         const w0 = try alloc.create(BlkQueueWorker);
-        w0.* = .{ .qcow2_img = qimg };
+        w0.* = .{ .qcow2_img = qimg, .bw_bucket = bw_tb, .ops_bucket = ops_tb };
         const w1 = try alloc.create(BlkQueueWorker);
-        w1.* = .{ .qcow2_img = qimg };
+        w1.* = .{ .qcow2_img = qimg, .bw_bucket = bw_tb, .ops_bucket = ops_tb };
 
         // Use PROT_READ mmap on tmpfs (/dev/shm) for 6+ GB/s zero-syscall reads;
         // on real NVMe/ext4/XFS disks, route reads through pipelined io_uring READV instead of mmap page faults.
@@ -126,11 +193,14 @@ pub const VirtioBlk = struct {
     }
 
     pub fn readConfig(self: VirtioBlk, off: u64, len: u64) u64 {
-        var cfg: [40]u8 = .{0} ** 40;
+        var cfg: [48]u8 = .{0} ** 48;
         std.mem.writeInt(u64, cfg[0..8], self.num_sectors, .little);
         std.mem.writeInt(u32, cfg[8..12], 1048576, .little); // size_max = 1 MiB
         std.mem.writeInt(u32, cfg[12..16], 254, .little); // seg_max = 254
         std.mem.writeInt(u16, cfg[34..36], 2, .little); // num_queues = 2
+        std.mem.writeInt(u32, cfg[36..40], 2097152, .little); // max_discard_sectors = 1 GiB
+        std.mem.writeInt(u32, cfg[40..44], 16, .little); // max_discard_seg = 16
+        std.mem.writeInt(u32, cfg[44..48], 8, .little); // discard_sector_alignment = 4 KiB
         var val: u64 = 0;
         for (0..@min(len, 8)) |i| {
             if (off + i < cfg.len) {
@@ -383,6 +453,15 @@ pub fn blkWorkerLoop(w: *BlkQueueWorker) void {
             var status: u8 = VIRTIO_BLK_S_OK;
             var deferred_write = false;
 
+            if (req_type == VIRTIO_BLK_T_IN or req_type == VIRTIO_BLK_T_OUT) {
+                if (w.ops_bucket.size > 0) w.ops_bucket.consume(1);
+                if (w.bw_bucket.size > 0) {
+                    var req_bytes: u64 = 0;
+                    for (data_descs[0..n_data]) |d| req_bytes += d.len;
+                    w.bw_bucket.consume(req_bytes);
+                }
+            }
+
             if (req_type == VIRTIO_BLK_T_IN) {
                 if (byte_off_opt == null) {
                     status = VIRTIO_BLK_S_IOERR;
@@ -549,6 +628,34 @@ pub fn blkWorkerLoop(w: *BlkQueueWorker) void {
                 }
                 if (!w.readonly and linux.E.init(linux.fdatasync(w.disk_fd)) != .SUCCESS) {
                     status = VIRTIO_BLK_S_IOERR;
+                }
+            } else if (req_type == VIRTIO_BLK_T_DISCARD) {
+                if (w.readonly) {
+                    status = VIRTIO_BLK_S_IOERR;
+                } else {
+                    for (data_descs[0..n_data]) |d| {
+                        if (d.len < 16 or (d.len % 16) != 0) {
+                            status = VIRTIO_BLK_S_IOERR;
+                            break;
+                        }
+                        const segs = mem.slice(d.addr, d.len) orelse {
+                            status = VIRTIO_BLK_S_IOERR;
+                            break;
+                        };
+                        var soff: usize = 0;
+                        while (soff + 16 <= segs.len) : (soff += 16) {
+                            const d_sec = std.mem.readInt(u64, segs[soff..][0..8], .little);
+                            const d_num = std.mem.readInt(u32, segs[soff + 8 ..][0..4], .little);
+                            const boff = std.math.mul(u64, d_sec, 512) catch continue;
+                            const blen = std.math.mul(u64, d_num, 512) catch continue;
+                            if (blen == 0) continue;
+                            const fr = linux.fallocate(w.disk_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, @intCast(boff), @intCast(blen));
+                            if (linux.E.init(fr) != .SUCCESS) {
+                                var range = [2]u64{ boff, blen };
+                                _ = kvm.ioctlRaw(w.disk_fd, BLKDISCARD, @intFromPtr(&range));
+                            }
+                        }
+                    }
                 }
             } else if (req_type == VIRTIO_BLK_T_GET_ID) {
                 if (n_data > 0) {

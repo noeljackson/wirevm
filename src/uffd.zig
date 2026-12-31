@@ -9,6 +9,135 @@ const UFFDIO_API: u32 = 0xc018aa3f;
 const UFFDIO_REGISTER: u32 = 0xc020aa00;
 const UFFDIO_COPY: u32 = 0xc028aa03;
 const UFFDIO_ZEROPAGE: u32 = 0xc020aa04;
+const USERFAULTFD_IOC_NEW: u32 = 0xaa00;
+
+const CmsgHdr = extern struct {
+    len: usize,
+    level: i32,
+    cmsg_type: i32,
+};
+
+fn cmsgAlign(n: usize) usize {
+    return (n + @sizeOf(usize) - 1) & ~@as(usize, @sizeOf(usize) - 1);
+}
+
+fn sendMsgWithOptionalFd(sock_fd: i32, payload: []const u8, opt_fd: ?i32) !void {
+    if (payload.len == 0) return error.InvalidInput;
+    var iov = [_]posix.iovec_const{.{ .base = payload.ptr, .len = payload.len }};
+    var cmsg_buf: [64]u8 align(@alignOf(CmsgHdr)) = .{0} ** 64;
+    var msg = linux.msghdr_const{
+        .name = null,
+        .namelen = 0,
+        .iov = &iov,
+        .iovlen = 1,
+        .control = null,
+        .controllen = 0,
+        .flags = 0,
+    };
+    if (opt_fd) |fd| {
+        const hdr_len = cmsgAlign(@sizeOf(CmsgHdr));
+        const data_len = @sizeOf(i32);
+        const total = cmsgAlign(hdr_len + data_len);
+        const hdr: *CmsgHdr = @ptrCast(@alignCast(&cmsg_buf));
+        hdr.* = .{
+            .len = hdr_len + data_len,
+            .level = posix.SOL.SOCKET,
+            .cmsg_type = 1, // SCM_RIGHTS
+        };
+        std.mem.writeInt(i32, cmsg_buf[hdr_len..][0..4], fd, .little);
+        msg.control = &cmsg_buf;
+        msg.controllen = @intCast(total);
+    }
+    const r = linux.sendmsg(sock_fd, &msg, linux.MSG.NOSIGNAL);
+    if (linux.E.init(r) != .SUCCESS or r != payload.len) return error.SendFailed;
+}
+
+fn recvMsgWithOptionalFd(sock_fd: i32, buf: []u8) !struct { n: usize, fd: ?i32 } {
+    var iov = [_]posix.iovec{.{ .base = buf.ptr, .len = buf.len }};
+    var cmsg_buf: [64]u8 align(@alignOf(CmsgHdr)) = .{0} ** 64;
+    var msg = linux.msghdr{
+        .name = null,
+        .namelen = 0,
+        .iov = &iov,
+        .iovlen = 1,
+        .control = &cmsg_buf,
+        .controllen = cmsg_buf.len,
+        .flags = 0,
+    };
+    const r = linux.recvmsg(sock_fd, &msg, linux.MSG.CMSG_CLOEXEC);
+    if (linux.E.init(r) != .SUCCESS or r == 0) return error.RecvFailed;
+    var got_fd: ?i32 = null;
+    if (msg.controllen >= @sizeOf(CmsgHdr)) {
+        const hdr: *const CmsgHdr = @ptrCast(@alignCast(&cmsg_buf));
+        const hdr_len = cmsgAlign(@sizeOf(CmsgHdr));
+        if (hdr.level == posix.SOL.SOCKET and hdr.cmsg_type == 1 and hdr.len >= hdr_len + 4) {
+            const raw_fd = std.mem.readInt(i32, cmsg_buf[hdr_len..][0..4], .little);
+            if (raw_fd >= 0) got_fd = raw_fd;
+        }
+    }
+    return .{ .n = r, .fd = got_fd };
+}
+
+fn mintRawUffd(dev_uffd_fd: ?i32) !i32 {
+    const flags: u32 = @bitCast(posix.O{ .CLOEXEC = true, .NONBLOCK = true });
+    if (dev_uffd_fd) |dfd| {
+        const r = kvm.ioctlRaw(dfd, USERFAULTFD_IOC_NEW, flags);
+        if (r < 0) return error.UffdCreateFailed;
+        return @intCast(r);
+    }
+    if (posix.open("/dev/userfaultfd", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0)) |dfd| {
+        defer posix.close(dfd);
+        const r = kvm.ioctlRaw(dfd, USERFAULTFD_IOC_NEW, flags);
+        if (r >= 0) return @intCast(r);
+    } else |_| {}
+    const sr = linux.syscall1(.userfaultfd, flags);
+    if (linux.E.init(sr) != .SUCCESS) return error.UffdCreateFailed;
+    return @intCast(sr);
+}
+
+/// Complete external UFFD SCM_RIGHTS handover compatible with Cloud Hypervisor
+/// `memory_restore_mode = "ExternalUffd"` + `uffd_socket`:
+/// 1. Connect to `socket_path` and receive `{"op":"create_uffd"}` + optional `/dev/userfaultfd` fd.
+/// 2. Mint a raw userfaultfd bound to this process's address space via `USERFAULTFD_IOC_NEW`.
+/// 3. Send `{"regions":[{"host_addr":...,"len":...,"snapshot_offset":0}]}` + `uffd_fd` via SCM_RIGHTS.
+/// 4. Wait for `{"status":"ready"}` before returning so paging is armed prior to vCPU resume.
+pub fn performExternalHandover(socket_path: []const u8, host_addr: u64, len: u64) !void {
+    return performExternalHandoverWith(socket_path, host_addr, len, mintRawUffd);
+}
+
+fn performExternalHandoverWith(
+    socket_path: []const u8,
+    host_addr: u64,
+    len: u64,
+    create_fn: *const fn (?i32) anyerror!i32,
+) !void {
+    const sfd = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
+    defer posix.close(sfd);
+    var addr: posix.sockaddr.un = .{ .family = posix.AF.UNIX, .path = .{0} ** 108 };
+    if (socket_path.len >= addr.path.len) return error.NameTooLong;
+    @memcpy(addr.path[0..socket_path.len], socket_path);
+    try posix.connect(sfd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
+
+    var rx_buf: [4096]u8 = undefined;
+    const req = try recvMsgWithOptionalFd(sfd, &rx_buf);
+    defer if (req.fd) |dfd| posix.close(dfd);
+    if (std.mem.indexOf(u8, rx_buf[0..req.n], "\"create_uffd\"") == null) return error.InvalidOp;
+
+    const uffd_fd = try create_fn(req.fd);
+    defer posix.close(uffd_fd);
+
+    var tx_buf: [256]u8 = undefined;
+    const msg = try std.fmt.bufPrint(
+        &tx_buf,
+        "{{\"regions\":[{{\"host_addr\":{d},\"len\":{d},\"snapshot_offset\":0}}]}}",
+        .{ host_addr, len },
+    );
+    try sendMsgWithOptionalFd(sfd, msg, uffd_fd);
+
+    const ack = try recvMsgWithOptionalFd(sfd, &rx_buf);
+    if (ack.fd) |efd| posix.close(efd);
+    if (std.mem.indexOf(u8, rx_buf[0..ack.n], "\"ready\"") == null) return error.NotReady;
+}
 
 const UFFDIO_REGISTER_MODE_MISSING: u64 = 1 << 0;
 const UFFD_EVENT_PAGEFAULT: u8 = 0x12;
@@ -168,4 +297,44 @@ test "UffdMsg ABI layout matches Linux x86_64/aarch64 uffd_msg" {
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(UffdMsg));
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(UffdioCopy));
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(UffdioRegister));
+}
+
+test "external UFFD SCM_RIGHTS handover exchanges fds, regions, and ready ack" {
+    const spath = "/tmp/wirevm-test-ext-uffd.sock";
+    posix.unlink(spath) catch {};
+    defer posix.unlink(spath) catch {};
+
+    const lfd = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
+    defer posix.close(lfd);
+    var addr: posix.sockaddr.un = .{ .family = posix.AF.UNIX, .path = .{0} ** 108 };
+    @memcpy(addr.path[0..spath.len], spath);
+    try posix.bind(lfd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
+    try posix.listen(lfd, 4);
+
+    const srv = try std.Thread.spawn(.{}, struct {
+        fn run(listen_fd: i32) void {
+            const cfd = posix.accept(listen_fd, null, null, posix.SOCK.CLOEXEC) catch return;
+            defer posix.close(cfd);
+            const dummy_dev: i32 = @intCast(linux.eventfd(0, linux.EFD.CLOEXEC));
+            defer posix.close(dummy_dev);
+            sendMsgWithOptionalFd(cfd, "{\"op\":\"create_uffd\"}", dummy_dev) catch return;
+            var rbuf: [1024]u8 = undefined;
+            const reg = recvMsgWithOptionalFd(cfd, &rbuf) catch return;
+            if (reg.fd) |ufd| posix.close(ufd) else return;
+            if (std.mem.indexOf(u8, rbuf[0..reg.n], "\"host_addr\":4096") == null) return;
+            sendMsgWithOptionalFd(cfd, "{\"status\":\"ready\"}", null) catch return;
+        }
+    }.run, .{lfd});
+
+    const mockCreate = struct {
+        fn f(dev_fd: ?i32) anyerror!i32 {
+            if (dev_fd == null) return error.MissingDevFd;
+            const efd = linux.eventfd(0, linux.EFD.CLOEXEC);
+            if (linux.E.init(efd) != .SUCCESS) return error.EventfdFailed;
+            return @intCast(efd);
+        }
+    }.f;
+
+    try performExternalHandoverWith(spath, 4096, 65536, mockCreate);
+    srv.join();
 }

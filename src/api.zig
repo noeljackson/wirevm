@@ -11,8 +11,10 @@ pub const ApiCallbacks = struct {
     restore_mmio: *const fn (*anyopaque) void,
     add_disk: *const fn (*anyopaque, []const u8, []const u8, []const u8) bool,
     resize_balloon: *const fn (*anyopaque, u64) bool,
+    resize_mem: ?*const fn (*anyopaque, u64) bool = null,
     vm_create: ?*const fn (*anyopaque, []const u8) bool = null,
     vm_boot: ?*const fn (*anyopaque) bool = null,
+    vm_restore: ?*const fn (*anyopaque, []const u8, ?[]const u8, ?[]const u8) bool = null,
     vm_receive_migration: ?*const fn (*anyopaque, []const u8) bool = null,
 };
 
@@ -69,9 +71,13 @@ fn sendHttp(cfd: i32, status: []const u8, body: []const u8, keep_alive: bool) vo
 
 const SnapshotReq = struct { destination_url: ?[]const u8 = null };
 const RecvMigReq = struct { receiver_url: ?[]const u8 = null };
-const RestoreReq = struct { source_url: ?[]const u8 = null };
+const RestoreReq = struct {
+    source_url: ?[]const u8 = null,
+    memory_restore_mode: ?[]const u8 = null,
+    uffd_socket: ?[]const u8 = null,
+};
 const AddDiskReq = struct { path: ?[]const u8 = null, id: ?[]const u8 = null, serial: ?[]const u8 = null };
-const ResizeReq = struct { desired_vcpus: ?u64 = null, balloon_mib: ?u64 = null };
+const ResizeReq = struct { desired_vcpus: ?u64 = null, desired_ram: ?u64 = null, balloon_mib: ?u64 = null };
 
 fn parseJson(comptime T: type, body: []const u8, scratch: *[4096]u8) ?T {
     @setRuntimeSafety(true);
@@ -289,17 +295,25 @@ fn handleConn(cfd: i32, ctx: *ApiCtx) void {
                 continue;
             };
             const dir = if (std.mem.startsWith(u8, src_url, "file://")) src_url[7..] else src_url;
-            var sp_buf: [256]u8 = undefined;
-            var mp_buf: [256]u8 = undefined;
-            const sp_json = std.fmt.bufPrint(&sp_buf, "{s}/state.json", .{dir}) catch "";
-            const sp = if (std.fs.cwd().access(sp_json, .{})) |_| sp_json else |_| (std.fmt.bufPrint(&sp_buf, "{s}/state.bin", .{dir}) catch "");
-            const mp = std.fmt.bufPrint(&mp_buf, "{s}/memory-ranges", .{dir}) catch "";
-            if (snap.prewarmRestoreNow(ctx.vm_fd, ctx.num_vcpus, ctx.guest_mem.base, ctx.guest_mem.size, sp, mp)) |_| {
-                ctx.cb.restore_mmio(ctx.cb.ctx_ptr);
-                kvm.setPaused(false);
-                sendHttp(cfd, "204 No Content", "", keep_alive);
-            } else |_| {
-                sendHttp(cfd, "500 Internal Server Error", "[\"Prewarmed restore failed\"]", keep_alive);
+            if (ctx.cb.vm_restore) |f| {
+                if (f(ctx.cb.ctx_ptr, dir, rreq.memory_restore_mode, rreq.uffd_socket)) {
+                    sendHttp(cfd, "204 No Content", "", keep_alive);
+                } else {
+                    sendHttp(cfd, "500 Internal Server Error", "[\"vm.restore failed\"]", keep_alive);
+                }
+            } else {
+                var sp_buf: [256]u8 = undefined;
+                var mp_buf: [256]u8 = undefined;
+                const sp_json = std.fmt.bufPrint(&sp_buf, "{s}/state.json", .{dir}) catch "";
+                const sp = if (std.fs.cwd().access(sp_json, .{})) |_| sp_json else |_| (std.fmt.bufPrint(&sp_buf, "{s}/state.bin", .{dir}) catch "");
+                const mp = std.fmt.bufPrint(&mp_buf, "{s}/memory-ranges", .{dir}) catch "";
+                if (snap.prewarmRestoreNow(ctx.vm_fd, ctx.num_vcpus, ctx.guest_mem.base, ctx.guest_mem.size, sp, mp)) |_| {
+                    ctx.cb.restore_mmio(ctx.cb.ctx_ptr);
+                    kvm.setPaused(false);
+                    sendHttp(cfd, "204 No Content", "", keep_alive);
+                } else |_| {
+                    sendHttp(cfd, "500 Internal Server Error", "[\"Prewarmed restore failed\"]", keep_alive);
+                }
             }
         } else if (std.mem.startsWith(u8, req, "PUT /api/v1/vm.add-disk ")) {
             const dreq = parseJson(AddDiskReq, body, &json_scratch) orelse AddDiskReq{};
@@ -337,6 +351,16 @@ fn handleConn(cfd: i32, ctx: *ApiCtx) void {
                 }
                 kvm.vcpuSetDesired(@intCast(dv));
                 handled = true;
+            }
+            if (rreq.desired_ram) |dram| {
+                if (ctx.cb.resize_mem) |rm| {
+                    if (!rm(ctx.cb.ctx_ptr, dram)) {
+                        sendHttp(cfd, "400 Bad Request", "[\"desired_ram out of range\"]", keep_alive);
+                        if (!keep_alive) return;
+                        continue;
+                    }
+                    handled = true;
+                }
             }
             if (rreq.balloon_mib) |bm| {
                 if (!ctx.cb.resize_balloon(ctx.cb.ctx_ptr, bm)) {
