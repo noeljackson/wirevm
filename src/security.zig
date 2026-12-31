@@ -241,6 +241,7 @@ const VCPU_ALLOWED_IOCTLS = [_]u32{
     0x4090ae82, // KVM_SET_REGS
     0x8138ae83, // KVM_GET_SREGS
     0x4138ae84, // KVM_SET_SREGS
+    0x4020aed2, // KVM_SET_MEMORY_ATTRIBUTES (SEV-SNP private/shared PSC)
 };
 
 pub fn applySeccompVcpuThread() bool {

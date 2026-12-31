@@ -16,6 +16,8 @@ const migration = @import("migration.zig");
 const pcie_vfio = @import("pcie_vfio.zig");
 const fdt = @import("fdt.zig");
 const arch_arm64 = @import("arch_arm64.zig");
+const fw_cfg = @import("fw_cfg.zig");
+const sev_snp = @import("sev_snp.zig");
 const snap = @import("snapshot.zig");
 const sec = @import("security.zig");
 const api = @import("api.zig");
@@ -54,6 +56,10 @@ const CliConfig = struct {
     seccomp_enable: bool = false,
     landlock_enable: bool = false,
     landlock_rules: std.ArrayList(sec.LandlockRule),
+    sev_snp: bool = false,
+    igvm_path: ?[]const u8 = null,
+    host_data_hex: ?[]const u8 = null,
+    fw_cfg_enable: bool = false,
 };
 
 const MmioBus = struct {
@@ -468,8 +474,10 @@ const VcpuCtx = struct {
     guest_mem: kvm.GuestMem,
     serial_mu: *std.Thread.Mutex,
     ser: *serial.Serial16550,
+    fw_cfg_dev: *fw_cfg.FwCfg,
     mmio_mu: *std.Thread.Mutex,
     mmio: *MmioBus,
+    sev_snp: bool = false,
 };
 
 fn vcpuLoop(ctx: VcpuCtx) void {
@@ -490,6 +498,8 @@ fn vcpuLoop(ctx: VcpuCtx) void {
         // Park at pause barrier until prewarmRestoreNow populates RAM + vCPU state
     } else if (ctx.is_restore) {
         snap.applyVcpuState(vcpu_fd, ctx.vcpu_id);
+    } else if (ctx.sev_snp) {
+        // Initial BSP/AP state is provided by the measured IGVM VMSA
     } else if (ctx.vcpu_id == 0) {
         pvh.configurePvhBsp(vcpu_fd, ctx.boot_target) catch {
             kvm.requestShutdown();
@@ -539,6 +549,18 @@ fn vcpuLoop(ctx: VcpuCtx) void {
                         kvm_run[doff] = ctx.ser.pioIn(port);
                     }
                 }
+            } else if (port >= fw_cfg.FW_CFG_PORT_SEL and port <= fw_cfg.FW_CFG_PORT_DMA_LO + 3) {
+                ctx.mmio_mu.lock();
+                defer ctx.mmio_mu.unlock();
+                const doff: usize = @intCast(data_off);
+                if (dir == kvm.KVM_EXIT_IO_OUT) {
+                    var v: u32 = 0;
+                    for (0..@min(size, 4)) |j| v |= @as(u32, kvm_run[doff + j]) << @intCast(j * 8);
+                    ctx.fw_cfg_dev.pioOut(ctx.guest_mem, port, size, v);
+                } else {
+                    const v = ctx.fw_cfg_dev.pioIn(port, size);
+                    for (0..@min(size, 4)) |j| kvm_run[doff + j] = @truncate(v >> @intCast(j * 8));
+                }
             } else if ((port == 0x64 and dir == kvm.KVM_EXIT_IO_OUT and kvm_run[@intCast(data_off)] == 0xfe) or
                 (port == 0x3c0 and dir == kvm.KVM_EXIT_IO_OUT and (kvm_run[@intCast(data_off)] & 0x20) != 0) or
                 (port == 0xcf9 and dir == kvm.KVM_EXIT_IO_OUT and (kvm_run[@intCast(data_off)] & 0x06) != 0))
@@ -567,6 +589,14 @@ fn vcpuLoop(ctx: VcpuCtx) void {
                     kvm_run[40 + j] = @truncate(v >> @intCast(j * 8));
                 }
             }
+        } else if (reason == sev_snp.KVM_EXIT_MEMORY_FAULT) {
+            const flags = std.mem.readInt(u64, kvm_run[32..40], .little);
+            const gpa = std.mem.readInt(u64, kvm_run[40..48], .little);
+            const fsize = std.mem.readInt(u64, kvm_run[48..56], .little);
+            sev_snp.setMemoryPrivate(ctx.vm_fd, gpa, fsize, (flags & sev_snp.KVM_MEMORY_ATTRIBUTE_PRIVATE) != 0) catch {
+                kvm.requestShutdown();
+                break;
+            };
         } else if (reason == kvm.KVM_EXIT_HLT or reason == kvm.KVM_EXIT_SHUTDOWN) {
             kvm.requestShutdown();
             break;
@@ -831,6 +861,18 @@ pub fn main() !void {
         } else if (std.mem.eql(u8, flag, "--balloon")) {
             cfg.balloon_enable = true;
             i += 1;
+        } else if (std.mem.eql(u8, flag, "--platform") and i + 1 < args.len) {
+            cfg.sev_snp = parseKvBool(args[i + 1], "sev_snp", false);
+            i += 2;
+        } else if (std.mem.eql(u8, flag, "--igvm") and i + 1 < args.len) {
+            cfg.igvm_path = args[i + 1];
+            i += 2;
+        } else if (std.mem.eql(u8, flag, "--host-data") and i + 1 < args.len) {
+            cfg.host_data_hex = args[i + 1];
+            i += 2;
+        } else if (std.mem.eql(u8, flag, "--fw-cfg-config") and i + 1 < args.len) {
+            cfg.fw_cfg_enable = true;
+            i += 2;
         } else if (std.mem.eql(u8, flag, "--seccomp") and i + 1 < args.len) {
             cfg.seccomp_enable = std.mem.eql(u8, args[i + 1], "true");
             i += 2;
@@ -874,7 +916,8 @@ pub fn main() !void {
         loadRestoreConfigJson(std.heap.page_allocator, rdir, &cfg);
     }
 
-    const vm_fd: i32 = @intCast(try kvm.ioctl(kvm_fd, kvm.KVM_CREATE_VM, 0));
+    const vm_type: u64 = if (cfg.sev_snp) sev_snp.KVM_X86_SNP_VM else 0;
+    const vm_fd: i32 = @intCast(try kvm.ioctl(kvm_fd, kvm.KVM_CREATE_VM, vm_type));
     defer posix.close(vm_fd);
 
     const mem_size: u64 = cfg.memory_mib * 1024 * 1024;
@@ -939,10 +982,19 @@ pub fn main() !void {
     };
     defer _ = linux.munmap(ram_ptr, @intCast(mem_size));
 
-    // Register guest memory BEFORE KVM_CREATE_IRQCHIP (avoids synchronize_srcu_expedited!).
-    // Skip KVM_MEM_LOG_DIRTY_PAGES on cold/prewarm restore (no dirty bitmap allocation).
-    try kvm.registerGuestMemory(vm_fd, ram_ptr, mem_size, cfg.restore_dir == null and !cfg.prewarm_restore);
+    var snp_gmem_fd: i32 = -1;
+    defer if (snp_gmem_fd >= 0) posix.close(snp_gmem_fd);
+    if (cfg.sev_snp) {
+        snp_gmem_fd = try sev_snp.registerSnpGuestMemory(vm_fd, ram_ptr, mem_size);
+    } else {
+        // Register guest memory BEFORE KVM_CREATE_IRQCHIP (avoids synchronize_srcu_expedited!).
+        // Skip KVM_MEM_LOG_DIRTY_PAGES on cold/prewarm restore (no dirty bitmap allocation).
+        try kvm.registerGuestMemory(vm_fd, ram_ptr, mem_size, cfg.restore_dir == null and !cfg.prewarm_restore);
+    }
     try kvm.initVmX86(vm_fd);
+
+    var fw_cfg_dev = fw_cfg.FwCfg.init(alloc);
+    defer fw_cfg_dev.deinit();
 
     var ser = serial.Serial16550{ .enabled = cfg.serial_enabled };
     if (cfg.serial_file) |sf| {
@@ -1031,6 +1083,27 @@ pub fn main() !void {
         max_vcpus = @max(max_vcpus, num_vcpus);
         snap.applyVmState(vm_fd);
         bus.restoreFromSnapshot(vm_fd, guest_mem);
+    } else if (cfg.sev_snp) {
+        try acpi.writeAcpiTables(guest_mem, num_vcpus, max_vcpus, bus.totalSlots());
+        if (cfg.fw_cfg_enable) {
+            if (cfg.kernel) |kp| {
+                const kf = try std.fs.cwd().openFile(kp, .{});
+                defer kf.close();
+                const kbytes = try kf.readToEndAlloc(alloc, 64 * 1024 * 1024);
+                var ibytes: []u8 = &.{};
+                if (cfg.initramfs) |ip| {
+                    const ifile = try std.fs.cwd().openFile(ip, .{});
+                    defer ifile.close();
+                    ibytes = try ifile.readToEndAlloc(alloc, 512 * 1024 * 1024);
+                }
+                try fw_cfg_dev.loadKernelArtifacts(kbytes, ibytes, cfg.cmdline);
+            }
+        }
+        const igvm_p = cfg.igvm_path orelse return error.MissingIgvm;
+        var parsed_igvm = try sev_snp.loadIgvmFile(alloc, igvm_p);
+        defer parsed_igvm.deinit(alloc);
+        const hdata: [32]u8 = if (cfg.host_data_hex) |hx| try sev_snp.parseHostDataHex(hx) else .{0} ** 32;
+        try sev_snp.launchSevSnpVm(vm_fd, guest_mem, &parsed_igvm, num_vcpus, hdata);
     } else {
         try acpi.writeAcpiTables(guest_mem, num_vcpus, max_vcpus, bus.totalSlots());
         boot_target = try pvh.loadPvhKernel(guest_mem, cfg.kernel.?, cfg.initramfs, cfg.cmdline);
@@ -1177,8 +1250,10 @@ pub fn main() !void {
             .guest_mem = guest_mem,
             .serial_mu = &serial_mu,
             .ser = &ser,
+            .fw_cfg_dev = &fw_cfg_dev,
             .mmio_mu = &mmio_mu,
             .mmio = &bus,
+            .sev_snp = cfg.sev_snp,
         }}));
     }
 
@@ -1200,8 +1275,10 @@ pub fn main() !void {
         .guest_mem = guest_mem,
         .serial_mu = &serial_mu,
         .ser = &ser,
+        .fw_cfg_dev = &fw_cfg_dev,
         .mmio_mu = &mmio_mu,
         .mmio = &bus,
+        .sev_snp = cfg.sev_snp,
     });
 
     for (threads.items) |th| th.join();
@@ -1222,6 +1299,8 @@ test {
     _ = pcie_vfio;
     _ = fdt;
     _ = arch_arm64;
+    _ = fw_cfg;
+    _ = sev_snp;
 }
 
 const BarePayload = struct {
@@ -1257,6 +1336,8 @@ fn runBareVmmMode(api_sock: []const u8, seccomp_enable: bool) !void {
     var serial_mu = std.Thread.Mutex{};
     var mmio_mu = std.Thread.Mutex{};
     var ser = serial.Serial16550{ .enabled = false };
+    var bare_fw_cfg = fw_cfg.FwCfg.init(alloc);
+    defer bare_fw_cfg.deinit();
     var bus = MmioBus{
         .disks = std.ArrayList(virtio_blk.VirtioBlk).init(alloc),
         .fs_devs = std.ArrayList(virtio_fs.VirtioFs).init(alloc),
@@ -1272,6 +1353,7 @@ fn runBareVmmMode(api_sock: []const u8, seccomp_enable: bool) !void {
         boot_target: pvh.BootTarget = .{ .entry_gpa = 0 },
         serial_mu: *std.Thread.Mutex,
         ser: *serial.Serial16550,
+        fw_cfg_dev: *fw_cfg.FwCfg,
         mmio_mu: *std.Thread.Mutex,
         bus: *MmioBus,
         api_ctx: *api.ApiCtx = undefined,
@@ -1379,6 +1461,7 @@ fn runBareVmmMode(api_sock: []const u8, seccomp_enable: bool) !void {
                     .guest_mem = s.api_ctx.guest_mem,
                     .serial_mu = s.serial_mu,
                     .ser = s.ser,
+                    .fw_cfg_dev = s.fw_cfg_dev,
                     .mmio_mu = s.mmio_mu,
                     .mmio = s.bus,
                 }}) catch return false;
@@ -1460,6 +1543,7 @@ fn runBareVmmMode(api_sock: []const u8, seccomp_enable: bool) !void {
         .mmap_size = mmap_size,
         .serial_mu = &serial_mu,
         .ser = &ser,
+        .fw_cfg_dev = &bare_fw_cfg,
         .mmio_mu = &mmio_mu,
         .bus = &bus,
         .vcpu_threads = std.ArrayList(std.Thread).init(alloc),
