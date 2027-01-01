@@ -1,0 +1,15 @@
+[package]
+name = "wirevm-rs"
+version = "0.4.0"
+edition = "2024"
+license = "MIT"
+description = "Zero-dependency pure-Rust KVM microVM hypervisor (wirevm port)"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
