@@ -30,6 +30,7 @@ const VIRTIO_BLK_S_IOERR: u8 = 1;
 const VIRTIO_BLK_S_UNSUPP: u8 = 2;
 
 pub const TokenBucket = struct {
+    mu: std.Thread.Mutex = .{},
     size: u64 = 0, // tokens per refill_ms (0 = unlimited)
     burst: u64 = 0,
     refill_ms: u64 = 1000,
@@ -51,28 +52,39 @@ pub const TokenBucket = struct {
         if (self.size == 0 or amount == 0) return;
         const cap = @max(self.size, self.burst);
         while (true) {
-            const now = std.time.nanoTimestamp();
-            if (now > self.last_ns) {
-                const elapsed_ns: u128 = @intCast(now - self.last_ns);
-                const refill_ns: u128 = @as(u128, self.refill_ms) * 1_000_000;
-                const add: u64 = @intCast(@min(@as(u128, cap), (elapsed_ns * @as(u128, self.size)) / refill_ns));
-                if (add > 0) {
-                    self.tokens = @min(cap, self.tokens + add);
-                    self.last_ns = now;
+            var wait_ns: u64 = 0;
+            {
+                self.mu.lock();
+                defer self.mu.unlock();
+                const now = std.time.nanoTimestamp();
+                if (now > self.last_ns) {
+                    const elapsed_ns: u128 = @intCast(now - self.last_ns);
+                    const refill_ns: u128 = @as(u128, self.refill_ms) * 1_000_000;
+                    const add: u64 = @intCast(@min(@as(u128, cap), (elapsed_ns * @as(u128, self.size)) / refill_ns));
+                    if (add > 0) {
+                        self.tokens = @min(cap, self.tokens + add);
+                        self.last_ns = now;
+                    }
                 }
+                if (self.tokens >= amount) {
+                    self.tokens -= amount;
+                    return;
+                }
+                const deficit = amount - self.tokens;
+                wait_ns = @intCast(@min(
+                    @as(u128, 50_000_000),
+                    (@as(u128, deficit) * @as(u128, self.refill_ms) * 1_000_000 + self.size - 1) / @as(u128, self.size),
+                ));
             }
-            if (self.tokens >= amount) {
-                self.tokens -= amount;
-                return;
-            }
-            const deficit = amount - self.tokens;
-            const wait_ns: u64 = @intCast(@min(
-                @as(u128, 50_000_000),
-                (@as(u128, deficit) * @as(u128, self.refill_ms) * 1_000_000 + self.size - 1) / @as(u128, self.size),
-            ));
             std.time.sleep(@max(wait_ns, 50_000));
         }
     }
+};
+
+pub const SharedRateLimitGroup = struct {
+    id: []const u8,
+    bw: TokenBucket,
+    ops: TokenBucket,
 };
 
 pub const DiskRateLimit = struct {
@@ -92,13 +104,21 @@ pub const DiskSpec = struct {
     direct: bool = false,
     sparse: bool = true,
     rate_limit: DiskRateLimit = .{},
+    rate_limit_group: ?[]const u8 = null,
+    shared_bw: ?*TokenBucket = null,
+    shared_ops: ?*TokenBucket = null,
 };
 
 pub const BlkQueueWorker = struct {
     active: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    stop: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     irq_status: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     next_avail: std.atomic.Value(u16) = std.atomic.Value(u16).init(0),
     next_used: std.atomic.Value(u16) = std.atomic.Value(u16).init(0),
+    read_ops: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    write_ops: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    read_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    write_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     kick_fd: i32 = -1,
     call_fd: i32 = -1,
     disk_fd: i32 = -1,
@@ -107,6 +127,8 @@ pub const BlkQueueWorker = struct {
     disk_size: u64 = 0,
     bw_bucket: TokenBucket = .{},
     ops_bucket: TokenBucket = .{},
+    shared_bw: ?*TokenBucket = null,
+    shared_ops: ?*TokenBucket = null,
     mmap_ptr: ?[*]align(4096) const u8 = null,
     mmap_len: usize = 0,
     desc_gpa: u64 = 0,
@@ -154,9 +176,9 @@ pub const VirtioBlk = struct {
         const bw_tb = TokenBucket.init(spec.rate_limit.bw_size, spec.rate_limit.bw_burst, spec.rate_limit.bw_refill_ms);
         const ops_tb = TokenBucket.init(spec.rate_limit.ops_size, spec.rate_limit.ops_burst, spec.rate_limit.ops_refill_ms);
         const w0 = try alloc.create(BlkQueueWorker);
-        w0.* = .{ .qcow2_img = qimg, .bw_bucket = bw_tb, .ops_bucket = ops_tb };
+        w0.* = .{ .qcow2_img = qimg, .bw_bucket = bw_tb, .ops_bucket = ops_tb, .shared_bw = spec.shared_bw, .shared_ops = spec.shared_ops };
         const w1 = try alloc.create(BlkQueueWorker);
-        w1.* = .{ .qcow2_img = qimg, .bw_bucket = bw_tb, .ops_bucket = ops_tb };
+        w1.* = .{ .qcow2_img = qimg, .bw_bucket = bw_tb, .ops_bucket = ops_tb, .shared_bw = spec.shared_bw, .shared_ops = spec.shared_ops };
 
         // Use PROT_READ mmap on tmpfs (/dev/shm) for 6+ GB/s zero-syscall reads;
         // on real NVMe/ext4/XFS disks, route reads through pipelined io_uring READV instead of mmap page faults.
@@ -190,6 +212,44 @@ pub const VirtioBlk = struct {
             .serial = spec.serial,
             .path = spec.path,
         };
+    }
+
+    pub const BlkStats = struct {
+        read_ops: u64,
+        write_ops: u64,
+        read_bytes: u64,
+        write_bytes: u64,
+    };
+
+    pub fn stats(self: VirtioBlk) BlkStats {
+        return .{
+            .read_ops = self.workers[0].read_ops.load(.monotonic) + self.workers[1].read_ops.load(.monotonic),
+            .write_ops = self.workers[0].write_ops.load(.monotonic) + self.workers[1].write_ops.load(.monotonic),
+            .read_bytes = self.workers[0].read_bytes.load(.monotonic) + self.workers[1].read_bytes.load(.monotonic),
+            .write_bytes = self.workers[0].write_bytes.load(.monotonic) + self.workers[1].write_bytes.load(.monotonic),
+        };
+    }
+
+    pub fn resizeDisk(self: *VirtioBlk, vm_fd: i32, new_size: u64) bool {
+        if (self.readonly or new_size == 0 or (new_size % 512) != 0) return false;
+        if (linux.E.init(linux.ftruncate(self.fd, @intCast(new_size))) != .SUCCESS) return false;
+        self.disk_size = new_size;
+        self.num_sectors = new_size / 512;
+        self.workers[0].disk_size = new_size;
+        self.workers[1].disk_size = new_size;
+        self.mmio.config_gen +%= 1;
+        self.mmio.interrupt_status |= 2;
+        if (vm_fd >= 0) kvm.raiseIrqPulse(vm_fd, self.mmio.irq);
+        return true;
+    }
+
+    pub fn detach(self: *VirtioBlk) void {
+        self.workers[0].stop.store(1, .release);
+        self.workers[1].stop.store(1, .release);
+        if (self.fd >= 0) {
+            posix.close(self.fd);
+            self.fd = -1;
+        }
     }
 
     pub fn readConfig(self: VirtioBlk, off: u64, len: u64) u64 {
@@ -317,7 +377,7 @@ fn doReadDirect(w: *BlkQueueWorker, iovs: []const posix.iovec, file_off: u64) bo
 pub fn blkWorkerLoop(w: *BlkQueueWorker) void {
     // Wait on futex until queue is activated by guest driver (zero 2ms boot sleep!)
     while (w.active.load(.acquire) == 0) {
-        if (kvm.g_shutdown.load(.acquire) != 0) return;
+        if (kvm.g_shutdown.load(.acquire) != 0 or w.stop.load(.acquire) != 0) return;
         const ts = linux.timespec{ .sec = 0, .nsec = 5_000_000 };
         _ = linux.syscall4(.futex, @intFromPtr(&w.active.raw), 128, 0, @intFromPtr(&ts));
     }
@@ -339,7 +399,7 @@ pub fn blkWorkerLoop(w: *BlkQueueWorker) void {
 
     var pfd = [_]posix.pollfd{.{ .fd = w.kick_fd, .events = posix.POLL.IN, .revents = 0 }};
 
-    while (kvm.g_shutdown.load(.acquire) == 0) {
+    while (kvm.g_shutdown.load(.acquire) == 0 and w.stop.load(.acquire) == 0) {
         if (kvm.g_paused.load(.acquire) != 0) {
             std.time.sleep(2 * std.time.ns_per_ms);
             continue;
@@ -454,11 +514,13 @@ pub fn blkWorkerLoop(w: *BlkQueueWorker) void {
             var deferred_write = false;
 
             if (req_type == VIRTIO_BLK_T_IN or req_type == VIRTIO_BLK_T_OUT) {
-                if (w.ops_bucket.size > 0) w.ops_bucket.consume(1);
-                if (w.bw_bucket.size > 0) {
+                const ops_b = w.shared_ops orelse &w.ops_bucket;
+                if (ops_b.size > 0) ops_b.consume(1);
+                const bw_b = w.shared_bw orelse &w.bw_bucket;
+                if (bw_b.size > 0) {
                     var req_bytes: u64 = 0;
                     for (data_descs[0..n_data]) |d| req_bytes += d.len;
-                    w.bw_bucket.consume(req_bytes);
+                    bw_b.consume(req_bytes);
                 }
             }
 
@@ -504,6 +566,8 @@ pub fn blkWorkerLoop(w: *BlkQueueWorker) void {
                             deferred_write = true;
                             _ = kvm.g_stat_blk_reads.fetchAdd(1, .monotonic);
                             _ = kvm.g_stat_blk_read_bytes.fetchAdd(total_len, .monotonic);
+                            _ = w.read_ops.fetchAdd(1, .monotonic);
+                            _ = w.read_bytes.fetchAdd(total_len, .monotonic);
                         } else |_| {
                             status = VIRTIO_BLK_S_IOERR;
                         }
@@ -535,6 +599,8 @@ pub fn blkWorkerLoop(w: *BlkQueueWorker) void {
                         used_len += total_len;
                         _ = kvm.g_stat_blk_reads.fetchAdd(1, .monotonic);
                         _ = kvm.g_stat_blk_read_bytes.fetchAdd(total_len, .monotonic);
+                        _ = w.read_ops.fetchAdd(1, .monotonic);
+                        _ = w.read_bytes.fetchAdd(total_len, .monotonic);
                     }
                 }
             } else if (req_type == VIRTIO_BLK_T_OUT) {
@@ -582,6 +648,8 @@ pub fn blkWorkerLoop(w: *BlkQueueWorker) void {
                                     deferred_write = true;
                                     _ = kvm.g_stat_blk_writes.fetchAdd(1, .monotonic);
                                     _ = kvm.g_stat_blk_write_bytes.fetchAdd(total_len, .monotonic);
+                                    _ = w.write_ops.fetchAdd(1, .monotonic);
+                                    _ = w.write_bytes.fetchAdd(total_len, .monotonic);
                                 } else |_| {}
                             }
                         }

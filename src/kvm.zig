@@ -256,13 +256,20 @@ pub fn registerGuestMemory(vm_fd: i32, ram: [*]u8, mem_size: u64, log_dirty: boo
     }
 }
 
-pub fn setupCpuid(kvm_fd: i32, vcpu_fd: i32, vcpu_id: u32, num_vcpus: u32) !void {
+pub fn setupCpuid(kvm_fd: i32, vcpu_fd: i32, vcpu_id: u32, num_vcpus: u32, nested: bool) !void {
     var cpuid: KvmCpuid2Buf = .{ .nent = 256 };
     _ = try ioctl(kvm_fd, KVM_GET_SUPPORTED_CPUID, @intFromPtr(&cpuid));
     for (cpuid.entries[0..cpuid.nent]) |*e| {
         if (e.function == 1) {
             e.ebx = (e.ebx & 0x0000_ffff) | ((num_vcpus & 0xff) << 16) | ((vcpu_id & 0xff) << 24);
             e.ecx |= (1 << 31); // Hypervisor present
+            if (!nested) {
+                e.ecx &= ~(@as(u32, 1) << 5); // Hide Intel VMX unless nested=on
+            }
+        } else if (e.function == 0x8000_0001) {
+            if (!nested) {
+                e.ecx &= ~(@as(u32, 1) << 2); // Hide AMD SVM unless nested=on
+            }
         } else if (e.function == 0xb or e.function == 0x1f) {
             e.edx = vcpu_id;
         }
@@ -319,7 +326,7 @@ pub const GuestMem = struct {
 };
 
 // Per-VM vCPU synchronization (SIGUSR1 kick + futex pause barrier + hotplug desired_vcpus)
-pub const MAX_VCPUS = 64;
+pub const MAX_VCPUS = 128;
 
 pub var g_vcpu_tids: [MAX_VCPUS]std.atomic.Value(i32) = [_]std.atomic.Value(i32){std.atomic.Value(i32).init(0)} ** MAX_VCPUS;
 pub var g_vcpu_fds: [MAX_VCPUS]std.atomic.Value(i32) = [_]std.atomic.Value(i32){std.atomic.Value(i32).init(-1)} ** MAX_VCPUS;

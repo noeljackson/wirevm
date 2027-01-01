@@ -4,9 +4,10 @@ const posix = std.posix;
 const kvm = @import("kvm.zig");
 const snap = @import("snapshot.zig");
 
-const WMIG_MAGIC: [6]u8 = .{ 'W', 'M', 'I', 'G', '1', 0 };
+const WMIG_MAGIC: [6]u8 = .{ 'W', 'M', 'I', 'G', '2', 0 };
 const FRAME_PAGE_RUN: u8 = 1;
 const FRAME_STATE_END: u8 = 2;
+const FRAME_CONFIG_JSON: u8 = 3;
 
 const MigHeader = extern struct {
     magic: [6]u8 = WMIG_MAGIC,
@@ -161,9 +162,9 @@ fn drainDirtyRound(
     return .{ .pages = r0.pages + r1.pages, .bytes = r0.bytes + r1.bytes };
 }
 
-// Live TCP pre-copy migration sender:
-// Streams guest RAM while VM runs, iterates KVM_GET_DIRTY_LOG until convergence,
-// pauses for final dirty pages + ZHV4 state cutover, then shuts down source.
+// Live TCP/Unix pre-copy migration sender:
+// Streams config.json + guest RAM while VM runs, iterates KVM_GET_DIRTY_LOG (slots 0 & 1)
+// until convergence, pauses for final dirty pages + ZHV5 state cutover.
 pub fn sendMigrationTcp(
     alloc: std.mem.Allocator,
     vm_fd: i32,
@@ -171,22 +172,39 @@ pub fn sendMigrationTcp(
     ram: [*]const u8,
     ram_size: u64,
     dest_url: []const u8,
+    config_json: []const u8,
     save_mmio: *const fn (*anyopaque) void,
     cb_ctx: *anyopaque,
 ) !MigrationStats {
     const fd = try connectMigrationUrl(dest_url);
     defer posix.close(fd);
 
+    // Ensure KVM dirty-page logging is enabled on both slots (including VMs restored from golden snapshots)
+    kvm.registerGuestMemory(vm_fd, @constCast(ram), ram_size, true) catch {};
+
     const mhdr = MigHeader{ .ram_size = ram_size, .num_vcpus = num_vcpus };
     try writeAll(fd, std.mem.asBytes(&mhdr));
 
+    if (config_json.len > 0) {
+        var chdr: [5]u8 = undefined;
+        chdr[0] = FRAME_CONFIG_JSON;
+        std.mem.writeInt(u32, chdr[1..5], @intCast(config_json.len), .little);
+        try writeAll(fd, &chdr);
+        try writeAll(fd, config_json);
+    }
+
     const num_pages: usize = @intCast(ram_size / 4096);
+    const low_pages: usize = @intCast(@min(@as(u64, num_pages), kvm.PCI_MMIO_HOLE_START / 4096));
     const bmap = try alloc.alloc(u8, (num_pages + 7) / 8);
     defer alloc.free(bmap);
 
-    // Clear initial dirty log before Round 0 live scan
+    // Clear initial dirty log on both slots before Round 0 live scan
     var dlog0 = kvm.KvmDirtyLog{ .slot = 0, .dirty_bitmap = bmap.ptr };
     _ = kvm.ioctlRaw(vm_fd, kvm.KVM_GET_DIRTY_LOG, @intFromPtr(&dlog0));
+    if (num_pages > low_pages) {
+        var dlog1 = kvm.KvmDirtyLog{ .slot = 1, .dirty_bitmap = bmap.ptr };
+        _ = kvm.ioctlRaw(vm_fd, kvm.KVM_GET_DIRTY_LOG, @intFromPtr(&dlog1));
+    }
 
     var stats = MigrationStats{};
 
@@ -257,11 +275,12 @@ pub const ReceivedMigration = struct {
     ram: [*]u8,
     ram_size: u64,
     num_vcpus: u32,
+    config_json: []u8,
 };
 
 // Live TCP / Unix migration receiver: accepts stream, allocates guest RAM dynamically
-// from WMIG1 header (supporting >3 GiB split-slot RAM), receives sparse pre-copy pages
-// + ZHV4 state, registers KVM memory + IRQCHIP, applies VM state, and ACKs sender.
+// from WMIG2 header (supporting >3 GiB split-slot RAM), receives config.json + sparse
+// pre-copy pages + ZHV5 state, registers KVM memory + IRQCHIP, applies VM state, and ACKs sender.
 pub fn receiveMigrationDynamic(
     alloc: std.mem.Allocator,
     vm_fd: i32,
@@ -288,10 +307,19 @@ pub fn receiveMigrationDynamic(
     try kvm.registerGuestMemory(vm_fd, ram, mhdr.ram_size, true);
     try kvm.initVmX86(vm_fd);
 
+    var cfg_json: []u8 = &.{};
     while (true) {
         var ftype: [1]u8 = undefined;
         try readExact(cfd, &ftype);
-        if (ftype[0] == FRAME_PAGE_RUN) {
+        if (ftype[0] == FRAME_CONFIG_JSON) {
+            var clen_b: [4]u8 = undefined;
+            try readExact(cfd, &clen_b);
+            const clen = std.mem.readInt(u32, &clen_b, .little);
+            if (clen > 256 * 1024) return error.InvalidMigrationFrame;
+            if (cfg_json.len > 0) alloc.free(cfg_json);
+            cfg_json = try alloc.alloc(u8, clen);
+            try readExact(cfd, cfg_json);
+        } else if (ftype[0] == FRAME_PAGE_RUN) {
             var rhdr: [12]u8 = undefined;
             try readExact(cfd, &rhdr);
             const off = std.mem.readInt(u64, rhdr[0..8], .little);
@@ -310,7 +338,7 @@ pub fn receiveMigrationDynamic(
             snap.applyVmState(vm_fd);
             const ok = [_]u8{0};
             try writeAll(cfd, &ok);
-            return .{ .ram = ram, .ram_size = mhdr.ram_size, .num_vcpus = n };
+            return .{ .ram = ram, .ram_size = mhdr.ram_size, .num_vcpus = n, .config_json = cfg_json };
         } else {
             return error.InvalidMigrationFrame;
         }
@@ -340,7 +368,15 @@ pub fn receiveMigrationTcp(
     while (true) {
         var ftype: [1]u8 = undefined;
         try readExact(cfd, &ftype);
-        if (ftype[0] == FRAME_PAGE_RUN) {
+        if (ftype[0] == FRAME_CONFIG_JSON) {
+            var clen_b: [4]u8 = undefined;
+            try readExact(cfd, &clen_b);
+            const clen = std.mem.readInt(u32, &clen_b, .little);
+            if (clen > 256 * 1024) return error.InvalidMigrationFrame;
+            const skip = try alloc.alloc(u8, clen);
+            defer alloc.free(skip);
+            try readExact(cfd, skip);
+        } else if (ftype[0] == FRAME_PAGE_RUN) {
             var rhdr: [12]u8 = undefined;
             try readExact(cfd, &rhdr);
             const off = std.mem.readInt(u64, rhdr[0..8], .little);

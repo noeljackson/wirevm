@@ -277,22 +277,39 @@ pub const VirtioRng = struct {
 
 pub const VirtioBalloon = struct {
     mmio: VirtioMmioState,
+    // Virtio 1.2 queue order when STATS_VQ and FREE_PAGE_HINT are NOT negotiated:
+    // 0 = inflateq, 1 = deflateq, 2 = reporting_vq (VIRTIO_BALLOON_F_REPORTING)
     queues: [3]VirtQueue,
     num_pages: u32 = 0,
     actual: u32 = 0,
+    deflate_on_oom: bool = true,
+    free_page_reporting: bool = true,
 
     pub fn init(irq: u32) VirtioBalloon {
+        return initWithOptions(irq, true, true);
+    }
+
+    pub fn initWithOptions(irq: u32, deflate_on_oom: bool, free_page_reporting: bool) VirtioBalloon {
+        var feats: u64 = 0;
+        if (deflate_on_oom) feats |= (1 << 2); // VIRTIO_BALLOON_F_DEFLATE_ON_OOM
+        if (free_page_reporting) feats |= (1 << 5); // VIRTIO_BALLOON_F_REPORTING
         return .{
-            .mmio = VirtioMmioState.init(VIRTIO_ID_BALLOON, irq, (1 << 1) | (1 << 5)),
+            .mmio = VirtioMmioState.init(VIRTIO_ID_BALLOON, irq, feats),
             .queues = .{ VirtQueue.init(128), VirtQueue.init(128), VirtQueue.init(128) },
+            .deflate_on_oom = deflate_on_oom,
+            .free_page_reporting = free_page_reporting,
         };
     }
 
-    pub fn setTargetMib(self: *VirtioBalloon, vm_fd: i32, mib: u64) void {
-        self.num_pages = @intCast(mib * 256);
+    pub fn setTargetBytes(self: *VirtioBalloon, vm_fd: i32, bytes: u64) void {
+        self.num_pages = @intCast(@min(@as(u64, std.math.maxInt(u32)), bytes / 4096));
         self.mmio.config_gen +%= 1;
         self.mmio.interrupt_status |= 2;
         if (vm_fd >= 0) kvm.raiseIrqPulse(vm_fd, self.mmio.irq);
+    }
+
+    pub fn setTargetMib(self: *VirtioBalloon, vm_fd: i32, mib: u64) void {
+        self.setTargetBytes(vm_fd, mib * 1024 * 1024);
     }
 
     pub fn mmioRead(self: VirtioBalloon, off: u64, len: u64) u64 {
@@ -331,6 +348,21 @@ pub const VirtioBalloon = struct {
                                 }
                             }
                         }
+                    }
+                } else if (qidx == 2 and self.free_page_reporting) {
+                    // reporting_vq: each descriptor in the chain is a free guest RAM range
+                    var idx: u16 = head;
+                    var steps: u32 = 0;
+                    while (steps < 256) : (steps += 1) {
+                        const d = self.queues[2].readDesc(mem, idx) orelse break;
+                        if (d.len >= 4096 and (d.addr & 0xfff) == 0) {
+                            const aligned_len = d.len & ~@as(u32, 0xfff);
+                            if (mem.gpaToOff(d.addr, aligned_len)) |moff| {
+                                _ = linux.madvise(mem.base + moff, aligned_len, linux.MADV.DONTNEED);
+                            }
+                        }
+                        if ((d.flags & VRING_DESC_F_NEXT) == 0) break;
+                        idx = d.next;
                     }
                 }
                 self.queues[qidx].pushUsed(mem, head, 0);

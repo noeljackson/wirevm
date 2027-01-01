@@ -3,9 +3,13 @@ const std = @import("std");
 const linux = std.os.linux;
 const posix = std.posix;
 
-// Landlock ABI v1+ pure-Zig syscalls (x86_64: 444, 445, 446)
-const LANDLOCK_ACCESS_FS_READ: u64 = (1 << 2) | (1 << 3); // READ_FILE | READ_DIR
-const LANDLOCK_ACCESS_FS_WRITE: u64 = (1 << 1) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12);
+// Landlock ABI v1-v3 pure-Zig syscalls (x86_64: 444, 445, 446)
+const LANDLOCK_CREATE_RULESET_VERSION: usize = 1 << 0;
+const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
+const LANDLOCK_ACCESS_FS_READ: u64 = LANDLOCK_ACCESS_FS_EXECUTE | (1 << 2) | (1 << 3); // EXECUTE | READ_FILE | READ_DIR
+const LANDLOCK_ACCESS_FS_WRITE_V1: u64 = (1 << 1) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12);
+const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13; // ABI v2
+const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14; // ABI v3
 
 const LandlockRulesetAttr = extern struct {
     handled_access_fs: u64,
@@ -64,7 +68,14 @@ pub fn applyProcessHardening() void {
 }
 
 pub fn applyLandlock(rules: []const LandlockRule) bool {
-    var attr = LandlockRulesetAttr{ .handled_access_fs = LANDLOCK_ACCESS_FS_READ | LANDLOCK_ACCESS_FS_WRITE };
+    const ver_r = linux.syscall3(.landlock_create_ruleset, 0, 0, LANDLOCK_CREATE_RULESET_VERSION);
+    if (linux.E.init(ver_r) != .SUCCESS) return false;
+    const abi_ver: usize = ver_r;
+    var write_mask: u64 = LANDLOCK_ACCESS_FS_WRITE_V1;
+    if (abi_ver >= 2) write_mask |= LANDLOCK_ACCESS_FS_REFER;
+    if (abi_ver >= 3) write_mask |= LANDLOCK_ACCESS_FS_TRUNCATE;
+
+    var attr = LandlockRulesetAttr{ .handled_access_fs = LANDLOCK_ACCESS_FS_READ | write_mask };
     const r = linux.syscall3(.landlock_create_ruleset, @intFromPtr(&attr), @sizeOf(LandlockRulesetAttr), 0);
     if (linux.E.init(r) != .SUCCESS) return false;
     const rfd: i32 = @intCast(r);
@@ -74,7 +85,7 @@ pub fn applyLandlock(rules: []const LandlockRule) bool {
         const pfd = posix.open(rule.path, .{ .ACCMODE = .RDONLY, .PATH = true, .CLOEXEC = true }, 0) catch continue;
         defer posix.close(pfd);
         var pb = LandlockPathBeneathAttr{
-            .allowed_access = if (rule.allow_write) (LANDLOCK_ACCESS_FS_READ | LANDLOCK_ACCESS_FS_WRITE) else LANDLOCK_ACCESS_FS_READ,
+            .allowed_access = if (rule.allow_write) (LANDLOCK_ACCESS_FS_READ | write_mask) else LANDLOCK_ACCESS_FS_READ,
             .parent_fd = pfd,
         };
         _ = linux.syscall4(.landlock_add_rule, @intCast(rfd), 1, @intFromPtr(&pb), 0);
@@ -150,34 +161,35 @@ const ALLOWED_SYSCALLS = if (builtin.cpu.arch == .aarch64) [_]linux.SYS{
     .fallocate,      .landlock_create_ruleset, .landlock_add_rule, .landlock_restrict_self,
 };
 
-pub fn applySeccomp() bool {
-    var prog: [ALLOWED_SYSCALLS.len + 6]SockFilter = undefined;
+fn buildSyscallAllowlistBpf(comptime syscalls: []const linux.SYS) [syscalls.len + 6]SockFilter {
+    @setEvalBranchQuota(4000);
+    var prog: [syscalls.len + 6]SockFilter = undefined;
     var n: usize = 0;
-
-    // Verify x86_64 arch (offset 4 in seccomp_data)
+    // Verify arch (offset 4 in seccomp_data)
     prog[n] = .{ .code = BPF_LD | BPF_W | BPF_ABS, .jt = 0, .jf = 0, .k = 4 };
     n += 1;
     prog[n] = .{ .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 1, .jf = 0, .k = AUDIT_ARCH_CURRENT };
     n += 1;
     prog[n] = .{ .code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_KILL_PROCESS };
     n += 1;
-
     // Load syscall nr (offset 0)
     prog[n] = .{ .code = BPF_LD | BPF_W | BPF_ABS, .jt = 0, .jf = 0, .k = 0 };
     n += 1;
-
-    for (ALLOWED_SYSCALLS, 0..) |sys, idx| {
-        const rem: u8 = @intCast(ALLOWED_SYSCALLS.len - 1 - idx);
+    for (syscalls, 0..) |sys, idx| {
+        const rem: u8 = @intCast(syscalls.len - 1 - idx);
         prog[n] = .{ .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = rem + 1, .jf = 0, .k = @intCast(@intFromEnum(sys)) };
         n += 1;
     }
-
     prog[n] = .{ .code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_KILL_PROCESS };
     n += 1;
     prog[n] = .{ .code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_ALLOW };
-    n += 1;
+    return prog;
+}
 
-    var fp = SockFprog{ .len = @intCast(n), .filter = &prog };
+const STATIC_MAIN_BPF = buildSyscallAllowlistBpf(&ALLOWED_SYSCALLS);
+
+pub fn applySeccomp() bool {
+    const fp = SockFprog{ .len = @intCast(STATIC_MAIN_BPF.len), .filter = &STATIC_MAIN_BPF };
     _ = linux.prctl(@intFromEnum(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0);
     // SECCOMP_SET_MODE_FILTER (1) | SECCOMP_FILTER_FLAG_TSYNC (1)
     const r = linux.syscall3(.seccomp, 1, 1, @intFromPtr(&fp));
@@ -204,28 +216,10 @@ const BLK_THREAD_SYSCALLS = if (builtin.cpu.arch == .aarch64) [_]linux.SYS{
     .exit_group,
 };
 
-pub fn applySeccompBlkThread() bool {
-    var prog: [BLK_THREAD_SYSCALLS.len + 6]SockFilter = undefined;
-    var n: usize = 0;
-    prog[n] = .{ .code = BPF_LD | BPF_W | BPF_ABS, .jt = 0, .jf = 0, .k = 4 };
-    n += 1;
-    prog[n] = .{ .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 1, .jf = 0, .k = AUDIT_ARCH_CURRENT };
-    n += 1;
-    prog[n] = .{ .code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_KILL_PROCESS };
-    n += 1;
-    prog[n] = .{ .code = BPF_LD | BPF_W | BPF_ABS, .jt = 0, .jf = 0, .k = 0 };
-    n += 1;
-    for (BLK_THREAD_SYSCALLS, 0..) |sys, idx| {
-        const rem: u8 = @intCast(BLK_THREAD_SYSCALLS.len - 1 - idx);
-        prog[n] = .{ .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = rem + 1, .jf = 0, .k = @intCast(@intFromEnum(sys)) };
-        n += 1;
-    }
-    prog[n] = .{ .code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_KILL_PROCESS };
-    n += 1;
-    prog[n] = .{ .code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_ALLOW };
-    n += 1;
+const STATIC_BLK_BPF = buildSyscallAllowlistBpf(&BLK_THREAD_SYSCALLS);
 
-    var fp = SockFprog{ .len = @intCast(n), .filter = &prog };
+pub fn applySeccompBlkThread() bool {
+    const fp = SockFprog{ .len = @intCast(STATIC_BLK_BPF.len), .filter = &STATIC_BLK_BPF };
     _ = linux.prctl(@intFromEnum(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0);
     const r = linux.prctl(@intFromEnum(linux.PR.SET_SECCOMP), 2, @intFromPtr(&fp), 0, 0);
     return linux.E.init(r) == .SUCCESS;
@@ -244,30 +238,33 @@ const VCPU_ALLOWED_IOCTLS = [_]u32{
     0x4020aed2, // KVM_SET_MEMORY_ATTRIBUTES (SEV-SNP private/shared PSC)
 };
 
-pub fn applySeccompVcpuThread() bool {
-    var prog: [VCPU_ALLOWED_IOCTLS.len + 7]SockFilter = undefined;
+fn buildVcpuIoctlBpf(comptime ioctls: []const u32) [ioctls.len + 6]SockFilter {
+    @setEvalBranchQuota(2000);
+    var prog: [ioctls.len + 6]SockFilter = undefined;
     var n: usize = 0;
-    // Load syscall nr; if not ioctl (16), allow (parent allowlist still governs)
     prog[n] = .{ .code = BPF_LD | BPF_W | BPF_ABS, .jt = 0, .jf = 0, .k = 0 };
     n += 1;
     prog[n] = .{ .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 1, .jf = 0, .k = @intCast(@intFromEnum(linux.SYS.ioctl)) };
     n += 1;
     prog[n] = .{ .code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_ALLOW };
     n += 1;
-    // Load low 32 bits of ioctl cmd (args[1] at offset 24 in seccomp_data)
     prog[n] = .{ .code = BPF_LD | BPF_W | BPF_ABS, .jt = 0, .jf = 0, .k = 24 };
     n += 1;
-    for (VCPU_ALLOWED_IOCTLS, 0..) |cmd, idx| {
-        const rem: u8 = @intCast(VCPU_ALLOWED_IOCTLS.len - 1 - idx);
+    for (ioctls, 0..) |cmd, idx| {
+        const rem: u8 = @intCast(ioctls.len - 1 - idx);
         prog[n] = .{ .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = rem + 1, .jf = 0, .k = cmd };
         n += 1;
     }
     prog[n] = .{ .code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_KILL_PROCESS };
     n += 1;
     prog[n] = .{ .code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_ALLOW };
-    n += 1;
+    return prog;
+}
 
-    var fp = SockFprog{ .len = @intCast(n), .filter = &prog };
+const STATIC_VCPU_BPF = buildVcpuIoctlBpf(&VCPU_ALLOWED_IOCTLS);
+
+pub fn applySeccompVcpuThread() bool {
+    const fp = SockFprog{ .len = @intCast(STATIC_VCPU_BPF.len), .filter = &STATIC_VCPU_BPF };
     _ = linux.prctl(@intFromEnum(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0);
     const r = linux.prctl(@intFromEnum(linux.PR.SET_SECCOMP), 2, @intFromPtr(&fp), 0, 0);
     return linux.E.init(r) == .SUCCESS;
@@ -289,28 +286,10 @@ const POLLER_THREAD_SYSCALLS = if (builtin.cpu.arch == .aarch64) [_]linux.SYS{
     .madvise,
 };
 
-pub fn applySeccompPollerThread() bool {
-    var prog: [POLLER_THREAD_SYSCALLS.len + 6]SockFilter = undefined;
-    var n: usize = 0;
-    prog[n] = .{ .code = BPF_LD | BPF_W | BPF_ABS, .jt = 0, .jf = 0, .k = 4 };
-    n += 1;
-    prog[n] = .{ .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = 1, .jf = 0, .k = AUDIT_ARCH_CURRENT };
-    n += 1;
-    prog[n] = .{ .code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_KILL_PROCESS };
-    n += 1;
-    prog[n] = .{ .code = BPF_LD | BPF_W | BPF_ABS, .jt = 0, .jf = 0, .k = 0 };
-    n += 1;
-    for (POLLER_THREAD_SYSCALLS, 0..) |sys, idx| {
-        const rem: u8 = @intCast(POLLER_THREAD_SYSCALLS.len - 1 - idx);
-        prog[n] = .{ .code = BPF_JMP | BPF_JEQ | BPF_K, .jt = rem + 1, .jf = 0, .k = @intCast(@intFromEnum(sys)) };
-        n += 1;
-    }
-    prog[n] = .{ .code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_KILL_PROCESS };
-    n += 1;
-    prog[n] = .{ .code = BPF_RET | BPF_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_ALLOW };
-    n += 1;
+const STATIC_POLLER_BPF = buildSyscallAllowlistBpf(&POLLER_THREAD_SYSCALLS);
 
-    var fp = SockFprog{ .len = @intCast(n), .filter = &prog };
+pub fn applySeccompPollerThread() bool {
+    const fp = SockFprog{ .len = @intCast(STATIC_POLLER_BPF.len), .filter = &STATIC_POLLER_BPF };
     _ = linux.prctl(@intFromEnum(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0);
     const r = linux.prctl(@intFromEnum(linux.PR.SET_SECCOMP), 2, @intFromPtr(&fp), 0, 0);
     return linux.E.init(r) == .SUCCESS;

@@ -67,6 +67,40 @@ pub const FwCfg = struct {
         try self.rebuildFileDir();
     }
 
+    /// Populate QEMU-compatible `etc/e820` table (20-byte packed entries: u64 addr, u64 len, u32 type=1 RAM).
+    pub fn populateE820(self: *FwCfg, mem_size: u64) !void {
+        const low_size = @min(mem_size, kvm.PCI_MMIO_HOLE_START);
+        const has_high = mem_size > kvm.PCI_MMIO_HOLE_START;
+        const count: usize = if (has_high) 2 else 1;
+        const buf = try self.alloc.alloc(u8, count * 20);
+        @memset(buf, 0);
+        // Entry 0: low RAM [0 .. low_size)
+        std.mem.writeInt(u64, buf[0..8], 0, .little);
+        std.mem.writeInt(u64, buf[8..16], low_size, .little);
+        std.mem.writeInt(u32, buf[16..20], 1, .little); // E820_RAM
+        if (has_high) {
+            // Entry 1: high RAM [4 GiB .. 4 GiB + high_size)
+            std.mem.writeInt(u64, buf[20..28], kvm.PCI_MMIO_HOLE_END, .little);
+            std.mem.writeInt(u64, buf[28..36], mem_size - kvm.PCI_MMIO_HOLE_START, .little);
+            std.mem.writeInt(u32, buf[36..40], 1, .little); // E820_RAM
+        }
+        try self.addFile("etc/e820", buf);
+    }
+
+    /// Populate `etc/acpi/rsdp` and `etc/acpi/tables` from the guest ACPI region for IGVM stage0.
+    pub fn populateAcpiFromGuest(self: *FwCfg, mem: kvm.GuestMem, rsdp_gpa: u64, tables_gpa: u64, tables_len: usize) !void {
+        if (mem.slice(rsdp_gpa, 36)) |rsdp_src| {
+            const rsdp_copy = try self.alloc.dupe(u8, rsdp_src);
+            try self.addFile("etc/acpi/rsdp", rsdp_copy);
+        }
+        if (tables_len > 0) {
+            if (mem.slice(tables_gpa, tables_len)) |tbl_src| {
+                const tbl_copy = try self.alloc.dupe(u8, tbl_src);
+                try self.addFile("etc/acpi/tables", tbl_copy);
+            }
+        }
+    }
+
     fn rebuildFileDir(self: *FwCfg) !void {
         if (self.dir_blob.len > 0) self.alloc.free(self.dir_blob);
         const total = 4 + self.files.items.len * 64;

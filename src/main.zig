@@ -28,6 +28,7 @@ const CliConfig = struct {
     cmdline: []const u8 = "console=ttyS0 rdinit=/init reboot=k panic=-1",
     vcpus: u32 = 1,
     max_vcpus: u32 = 1,
+    nested_kvm: bool = false,
     memory_mib: u64 = 256,
     hotplug_mem_mib: u64 = 0,
     shared_memory: bool = false,
@@ -40,17 +41,22 @@ const CliConfig = struct {
     vfio_device: ?[]const u8 = null,
     jailer: ?sec.JailerConfig = null,
     restore_uffd: bool = false,
+    restore_resume: bool = true,
+    restore_prefault: bool = false,
     serial_enabled: bool = true,
     serial_file: ?[]const u8 = null,
     disks: std.ArrayList(virtio_blk.DiskSpec),
+    rate_limit_groups: std.ArrayList(*virtio_blk.SharedRateLimitGroup),
     rng_src: ?[]const u8 = null,
     vsock: ?virtio_vsock.VsockSpec = null,
     fs_devs: std.ArrayList(virtio_fs.FsSpec),
     balloon_enable: bool = false,
+    balloon_deflate_on_oom: bool = true,
+    balloon_free_page_reporting: bool = true,
     console_file: ?[]const u8 = null,
     console_tty: bool = false,
     net_spec: ?virtio_net.NetSpec = null,
-    hotplug_slots: u32 = 0,
+    hotplug_slots: u32 = 4,
     api_socket: ?[]const u8 = null,
     restore_dir: ?[]const u8 = null,
     seccomp_enable: bool = false,
@@ -65,26 +71,66 @@ const CliConfig = struct {
 const MmioBus = struct {
     disks: std.ArrayList(virtio_blk.VirtioBlk),
     rng: ?virtio.VirtioRng = null,
+    rng_slot: u32 = std.math.maxInt(u32),
     vsock: ?virtio_vsock.VirtioVsock = null,
+    vsock_slot: u32 = std.math.maxInt(u32),
     fs_devs: std.ArrayList(virtio_fs.VirtioFs),
+    fs_base_slot: u32 = std.math.maxInt(u32),
     balloon: ?virtio.VirtioBalloon = null,
+    balloon_slot: u32 = std.math.maxInt(u32),
     vmem: ?virtio.VirtioMem = null,
+    vmem_slot: u32 = std.math.maxInt(u32),
     console: ?virtio.VirtioConsole = null,
+    console_slot: u32 = std.math.maxInt(u32),
     net: ?virtio_net.VirtioNet = null,
+    net_slot: u32 = std.math.maxInt(u32),
     pcie: pcie_vfio.PcieBus = pcie_vfio.PcieBus.init(),
+    next_slot: u32 = 0,
     spare_disk_slots: u32 = 0,
 
+    fn allocSlot(self: *MmioBus) u32 {
+        const s = self.next_slot;
+        self.next_slot += 1;
+        return s;
+    }
+
     fn totalSlots(self: MmioBus) u32 {
-        var n: u32 = @intCast(self.disks.items.len);
-        n += self.spare_disk_slots;
-        if (self.rng != null) n += 1;
-        if (self.vsock != null) n += 1;
-        n += @intCast(self.fs_devs.items.len);
-        if (self.balloon != null) n += 1;
-        if (self.vmem != null) n += 1;
-        if (self.console != null) n += 1;
-        if (self.net != null) n += 1;
-        return n;
+        return self.next_slot + self.spare_disk_slots;
+    }
+
+    fn memoryActualSize(self: MmioBus, base_ram: u64) u64 {
+        if (self.vmem) |vm| return base_ram + vm.plugged_size;
+        return base_ram;
+    }
+
+    fn formatCountersJson(self: MmioBus, buf: []u8) []const u8 {
+        var fbs = std.io.fixedBufferStream(buf);
+        const w = fbs.writer();
+        w.writeByte('{') catch return "{}";
+        var first = true;
+        for (self.disks.items) |d| {
+            const st = d.stats();
+            if (!first) w.writeByte(',') catch return "{}";
+            first = false;
+            w.print(
+                "\"{s}\":{{\"read_bytes\":{d},\"write_bytes\":{d},\"read_ops\":{d},\"write_ops\":{d}}}",
+                .{ d.id, st.read_bytes, st.write_bytes, st.read_ops, st.write_ops },
+            ) catch return "{}";
+        }
+        if (self.vsock) |vs| {
+            if (!first) w.writeByte(',') catch return "{}";
+            first = false;
+            w.print(
+                "\"{s}\":{{\"tx_bytes\":{d},\"rx_bytes\":{d},\"tx_frames\":0,\"rx_frames\":0}}",
+                .{
+                    vs.id,
+                    kvm.g_stat_vsock_tx_bytes.load(.monotonic),
+                    kvm.g_stat_vsock_rx_bytes.load(.monotonic),
+                },
+            ) catch return "{}";
+        }
+        w.writeByte('}') catch return "{}";
+        return fbs.getWritten();
     }
 
     fn handleRead(self: *MmioBus, gpa: u64, len: u64) ?u64 {
@@ -93,35 +139,29 @@ const MmioBus = struct {
         const rel = gpa - kvm.VIRTIO_MMIO_BASE_GPA;
         const slot = rel / kvm.VIRTIO_MMIO_STRIDE;
         const off = rel % kvm.VIRTIO_MMIO_STRIDE;
-        var cur: u64 = 0;
-        if (slot < self.disks.items.len) return self.disks.items[@intCast(slot)].mmioRead(off, len);
-        cur += self.disks.items.len;
+        for (self.disks.items) |d| {
+            if (d.slot == slot) return d.mmioRead(off, len);
+        }
         if (self.rng) |r| {
-            if (slot == cur) return r.mmioRead(off);
-            cur += 1;
+            if (slot == self.rng_slot) return r.mmioRead(off);
         }
         if (self.vsock) |v| {
-            if (slot == cur) return v.mmioRead(off, len);
-            cur += 1;
+            if (slot == self.vsock_slot) return v.mmioRead(off, len);
         }
-        if (slot >= cur and slot - cur < self.fs_devs.items.len) {
-            return self.fs_devs.items[@intCast(slot - cur)].mmioRead(off, len);
+        if (self.fs_devs.items.len > 0 and slot >= self.fs_base_slot and slot - self.fs_base_slot < self.fs_devs.items.len) {
+            return self.fs_devs.items[@intCast(slot - self.fs_base_slot)].mmioRead(off, len);
         }
-        cur += self.fs_devs.items.len;
         if (self.balloon) |b| {
-            if (slot == cur) return b.mmioRead(off, len);
-            cur += 1;
+            if (slot == self.balloon_slot) return b.mmioRead(off, len);
         }
         if (self.vmem) |vm| {
-            if (slot == cur) return vm.mmioRead(off, len);
-            cur += 1;
+            if (slot == self.vmem_slot) return vm.mmioRead(off, len);
         }
         if (self.console) |c| {
-            if (slot == cur) return c.mmioRead(off, len);
-            cur += 1;
+            if (slot == self.console_slot) return c.mmioRead(off, len);
         }
         if (self.net) |n| {
-            if (slot == cur) return n.mmioRead(off, len);
+            if (slot == self.net_slot) return n.mmioRead(off, len);
         }
         return null;
     }
@@ -132,54 +172,48 @@ const MmioBus = struct {
         const rel = gpa - kvm.VIRTIO_MMIO_BASE_GPA;
         const slot = rel / kvm.VIRTIO_MMIO_STRIDE;
         const off = rel % kvm.VIRTIO_MMIO_STRIDE;
-        var cur: u64 = 0;
-        if (slot < self.disks.items.len) {
-            self.disks.items[@intCast(slot)].mmioWrite(vm_fd, mem, off, val);
-            return;
+        for (self.disks.items) |*d| {
+            if (d.slot == slot) {
+                d.mmioWrite(vm_fd, mem, off, val);
+                return;
+            }
         }
-        cur += self.disks.items.len;
         if (self.rng) |*r| {
-            if (slot == cur) {
+            if (slot == self.rng_slot) {
                 r.mmioWrite(vm_fd, mem, off, val);
                 return;
             }
-            cur += 1;
         }
         if (self.vsock) |*v| {
-            if (slot == cur) {
+            if (slot == self.vsock_slot) {
                 v.mmioWrite(vm_fd, mem, off, val);
                 return;
             }
-            cur += 1;
         }
-        if (slot >= cur and slot - cur < self.fs_devs.items.len) {
-            self.fs_devs.items[@intCast(slot - cur)].mmioWrite(vm_fd, off, val);
+        if (self.fs_devs.items.len > 0 and slot >= self.fs_base_slot and slot - self.fs_base_slot < self.fs_devs.items.len) {
+            self.fs_devs.items[@intCast(slot - self.fs_base_slot)].mmioWrite(vm_fd, off, val);
             return;
         }
-        cur += self.fs_devs.items.len;
         if (self.balloon) |*b| {
-            if (slot == cur) {
+            if (slot == self.balloon_slot) {
                 b.mmioWrite(vm_fd, mem, off, val);
                 return;
             }
-            cur += 1;
         }
         if (self.vmem) |*vm| {
-            if (slot == cur) {
+            if (slot == self.vmem_slot) {
                 vm.mmioWrite(vm_fd, mem, off, val);
                 return;
             }
-            cur += 1;
         }
         if (self.console) |*c| {
-            if (slot == cur) {
+            if (slot == self.console_slot) {
                 c.mmioWrite(vm_fd, mem, off, val);
                 return;
             }
-            cur += 1;
         }
         if (self.net) |*n| {
-            if (slot == cur) {
+            if (slot == self.net_slot) {
                 n.mmioWrite(vm_fd, mem, off, val);
                 return;
             }
@@ -240,7 +274,6 @@ const MmioBus = struct {
 
     fn saveToSnapshot(self: *MmioBus) void {
         snap.clearSnapSlots();
-        var slot: usize = 0;
         for (self.disks.items) |*d| {
             for (0..2) |qi| {
                 if (d.workers[qi].active.load(.acquire) != 0) {
@@ -248,60 +281,51 @@ const MmioBus = struct {
                     d.queues[qi].next_used = d.workers[qi].next_used.load(.acquire);
                 }
             }
-            saveSlot(slot, d.mmio, &d.queues);
-            slot += 1;
+            saveSlot(d.slot, d.mmio, &d.queues);
         }
-        if (self.rng) |r| {
-            saveSlot(slot, r.mmio, &r.queues);
-            slot += 1;
-        }
-        if (self.vsock) |v| {
-            saveSlot(slot, v.mmio, &v.queues);
-            slot += 1;
-        }
+        if (self.rng) |r| saveSlot(self.rng_slot, r.mmio, &r.queues);
+        if (self.vsock) |v| saveSlot(self.vsock_slot, v.mmio, &v.queues);
         if (self.balloon) |b| {
-            saveSlot(slot, b.mmio, &b.queues);
-            slot += 1;
+            saveSlot(self.balloon_slot, b.mmio, &b.queues);
+            snap.g_snap_balloon = .{ .num_pages = b.num_pages, .actual = b.actual };
         }
-        if (self.console) |c| {
-            saveSlot(slot, c.mmio, &c.queues);
-            slot += 1;
+        if (self.vmem) |vm| {
+            saveSlot(self.vmem_slot, vm.mmio, &vm.queues);
+            var vms = snap.VmemSnap{
+                .requested_size = vm.requested_size,
+                .plugged_size = vm.plugged_size,
+            };
+            const n = @min(vm.plugged_bits.len, vms.plugged_bits.len);
+            if (n > 0) @memcpy(vms.plugged_bits[0..n], vm.plugged_bits[0..n]);
+            snap.g_snap_vmem = vms;
         }
-        if (self.net) |n| {
-            saveSlot(slot, n.mmio, &n.queues);
-            slot += 1;
-        }
+        if (self.console) |c| saveSlot(self.console_slot, c.mmio, &c.queues);
+        if (self.net) |n| saveSlot(self.net_slot, n.mmio, &n.queues);
     }
 
     fn restoreFromSnapshot(self: *MmioBus, vm_fd: i32, mem: kvm.GuestMem) void {
-        var slot: usize = 0;
         for (self.disks.items) |*d| {
-            loadSlot(slot, &d.mmio, &d.queues);
+            loadSlot(d.slot, &d.mmio, &d.queues);
             for (0..2) |qi| {
                 if (d.queues[qi].ready) d.activateWorker(qi, vm_fd, mem);
             }
-            slot += 1;
         }
-        if (self.rng) |*r| {
-            loadSlot(slot, &r.mmio, &r.queues);
-            slot += 1;
-        }
-        if (self.vsock) |*v| {
-            loadSlot(slot, &v.mmio, &v.queues);
-            slot += 1;
-        }
+        if (self.rng) |*r| loadSlot(self.rng_slot, &r.mmio, &r.queues);
+        if (self.vsock) |*v| loadSlot(self.vsock_slot, &v.mmio, &v.queues);
         if (self.balloon) |*b| {
-            loadSlot(slot, &b.mmio, &b.queues);
-            slot += 1;
+            loadSlot(self.balloon_slot, &b.mmio, &b.queues);
+            b.num_pages = snap.g_snap_balloon.num_pages;
+            b.actual = snap.g_snap_balloon.actual;
         }
-        if (self.console) |*c| {
-            loadSlot(slot, &c.mmio, &c.queues);
-            slot += 1;
+        if (self.vmem) |*vm| {
+            loadSlot(self.vmem_slot, &vm.mmio, &vm.queues);
+            vm.requested_size = snap.g_snap_vmem.requested_size;
+            vm.plugged_size = snap.g_snap_vmem.plugged_size;
+            const n = @min(vm.plugged_bits.len, snap.g_snap_vmem.plugged_bits.len);
+            if (n > 0) @memcpy(vm.plugged_bits[0..n], snap.g_snap_vmem.plugged_bits[0..n]);
         }
-        if (self.net) |*n| {
-            loadSlot(slot, &n.mmio, &n.queues);
-            slot += 1;
-        }
+        if (self.console) |*c| loadSlot(self.console_slot, &c.mmio, &c.queues);
+        if (self.net) |*n| loadSlot(self.net_slot, &n.mmio, &n.queues);
     }
 };
 
@@ -336,20 +360,54 @@ fn parentDirOf(path: []const u8) []const u8 {
     return ".";
 }
 
-fn buildConfigJson(alloc: std.mem.Allocator, cfg: *const CliConfig) ![]u8 {
+fn writeJsonEscaped(w: anytype, s: []const u8) !void {
+    try w.writeByte('"');
+    for (s) |ch| {
+        switch (ch) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            else => try w.writeByte(ch),
+        }
+    }
+    try w.writeByte('"');
+}
+
+fn buildConfigJson(alloc: std.mem.Allocator, cfg: *const CliConfig, bus_opt: ?*const MmioBus) ![]u8 {
     var out = std.ArrayList(u8).init(alloc);
     const w = out.writer();
     const mem_bytes = cfg.memory_mib * 1024 * 1024;
+    const boot_vcpus = if (bus_opt != null) kvm.g_desired_vcpus.load(.acquire) else cfg.vcpus;
+    const plugged_bytes: u64 = if (bus_opt) |b| (if (b.vmem) |vm| vm.plugged_size else 0) else 0;
     try w.print(
-        "{{\"cpus\":{{\"boot_vcpus\":{d},\"max_vcpus\":{d}}},\"memory\":{{\"size\":{d},\"shared\":{},\"mergeable\":false,\"hugepages\":false}},\"disks\":[",
-        .{ cfg.vcpus, cfg.max_vcpus, mem_bytes, cfg.shared_memory },
+        "{{\"cpus\":{{\"boot_vcpus\":{d},\"max_vcpus\":{d},\"nested\":{}}},\"memory\":{{\"size\":{d},\"shared\":{},\"mergeable\":false,\"hugepages\":false",
+        .{ boot_vcpus, cfg.max_vcpus, cfg.nested_kvm, mem_bytes, cfg.shared_memory },
     );
-    for (cfg.disks.items, 0..) |d, i| {
-        if (i > 0) try w.writeByte(',');
+    if (cfg.hotplug_mem_mib > 0) {
         try w.print(
-            "{{\"path\":\"{s}\",\"readonly\":{},\"direct\":{},\"vhost_user\":false,\"backing_files\":false,\"sparse\":{},\"id\":\"{s}\",\"serial\":\"{s}\",\"image_type\":\"Raw\",\"lock_granularity\":\"Full\"}}",
-            .{ d.path, d.readonly, d.direct, !d.readonly, d.id, d.serial },
+            ",\"hotplug_method\":\"VirtioMem\",\"hotplug_size\":{d},\"hotplugged_size\":{d}",
+            .{ cfg.hotplug_mem_mib * 1024 * 1024, plugged_bytes },
         );
+    }
+    try w.writeAll("},\"disks\":[");
+    if (bus_opt) |b| {
+        for (b.disks.items, 0..) |d, i| {
+            if (i > 0) try w.writeByte(',');
+            try w.print(
+                "{{\"path\":\"{s}\",\"readonly\":{},\"direct\":true,\"vhost_user\":false,\"backing_files\":false,\"sparse\":{},\"id\":\"{s}\",\"serial\":\"{s}\",\"image_type\":\"Raw\",\"lock_granularity\":\"Full\"}}",
+                .{ d.path, d.readonly, !d.readonly, d.id, d.serial },
+            );
+        }
+    } else {
+        for (cfg.disks.items, 0..) |d, i| {
+            if (i > 0) try w.writeByte(',');
+            try w.print(
+                "{{\"path\":\"{s}\",\"readonly\":{},\"direct\":{},\"vhost_user\":false,\"backing_files\":false,\"sparse\":{},\"id\":\"{s}\",\"serial\":\"{s}\",\"image_type\":\"Raw\",\"lock_granularity\":\"Full\"}}",
+                .{ d.path, d.readonly, d.direct, d.sparse, d.id, d.serial },
+            );
+        }
     }
     try w.writeAll("],\"fs\":[");
     for (cfg.fs_devs.items, 0..) |f, i| {
@@ -362,10 +420,27 @@ fn buildConfigJson(alloc: std.mem.Allocator, cfg: *const CliConfig) ![]u8 {
     } else {
         try w.writeAll("null");
     }
+    if (cfg.balloon_enable) {
+        try w.print(
+            ",\"balloon\":{{\"size\":0,\"deflate_on_oom\":{},\"free_page_reporting\":{}}}",
+            .{ cfg.balloon_deflate_on_oom, cfg.balloon_free_page_reporting },
+        );
+    }
     try w.writeAll(",\"payload\":{");
+    var has_pay = false;
     if (cfg.kernel) |k| {
         try w.print("\"kernel\":\"{s}\"", .{k});
-        if (cfg.initramfs) |ir| try w.print(",\"initramfs\":\"{s}\"", .{ir});
+        has_pay = true;
+    }
+    if (cfg.initramfs) |ir| {
+        if (has_pay) try w.writeByte(',');
+        try w.print("\"initramfs\":\"{s}\"", .{ir});
+        has_pay = true;
+    }
+    if (cfg.cmdline.len > 0) {
+        if (has_pay) try w.writeByte(',');
+        try w.writeAll("\"cmdline\":");
+        try writeJsonEscaped(w, cfg.cmdline);
     }
     try w.print(
         "}},\"rng\":{{\"src\":\"{s}\"}},\"serial\":{{\"mode\":\"{s}\"}},\"console\":{{\"mode\":\"Off\"}},\"landlock_enable\":{},\"landlock_rules\":[",
@@ -379,13 +454,20 @@ fn buildConfigJson(alloc: std.mem.Allocator, cfg: *const CliConfig) ![]u8 {
     return out.toOwnedSlice();
 }
 
-const SnapCfgCpus = struct { boot_vcpus: ?u32 = null, max_vcpus: ?u32 = null };
-const SnapCfgMem = struct { size: ?u64 = null, shared: ?bool = null };
-const SnapCfgDisk = struct { path: []const u8, id: ?[]const u8 = null, serial: ?[]const u8 = null, readonly: ?bool = null, direct: ?bool = null };
+const SnapCfgCpus = struct { boot_vcpus: ?u32 = null, max_vcpus: ?u32 = null, nested: ?bool = null };
+const SnapCfgMem = struct {
+    size: ?u64 = null,
+    shared: ?bool = null,
+    hotplug_method: ?[]const u8 = null,
+    hotplug_size: ?u64 = null,
+};
+const SnapCfgDisk = struct { path: []const u8, id: ?[]const u8 = null, serial: ?[]const u8 = null, readonly: ?bool = null, direct: ?bool = null, sparse: ?bool = null };
 const SnapCfgVsock = struct { cid: u64, socket: []const u8, id: ?[]const u8 = null };
 const SnapCfgFs = struct { tag: []const u8, socket: []const u8 };
 const SnapCfgRng = struct { src: ?[]const u8 = null };
 const SnapCfgSerial = struct { mode: ?[]const u8 = null };
+const SnapCfgBalloon = struct { size: ?u64 = null, deflate_on_oom: ?bool = null, free_page_reporting: ?bool = null };
+const SnapCfgPayload = struct { kernel: ?[]const u8 = null, initramfs: ?[]const u8 = null, cmdline: ?[]const u8 = null };
 const SnapCfgLlRule = struct { path: []const u8, access: ?[]const u8 = null };
 const SnapCfgDoc = struct {
     cpus: ?SnapCfgCpus = null,
@@ -395,38 +477,51 @@ const SnapCfgDoc = struct {
     fs: ?[]const SnapCfgFs = null,
     rng: ?SnapCfgRng = null,
     serial: ?SnapCfgSerial = null,
+    balloon: ?SnapCfgBalloon = null,
+    payload: ?SnapCfgPayload = null,
     landlock_enable: ?bool = null,
     landlock_rules: ?[]const SnapCfgLlRule = null,
 };
 
-fn loadRestoreConfigJson(alloc: std.mem.Allocator, rdir: []const u8, cfg: *CliConfig) void {
-    var pbuf: [256]u8 = undefined;
-    const cpath = std.fmt.bufPrint(&pbuf, "{s}/config.json", .{rdir}) catch return;
-    const f = std.fs.cwd().openFile(cpath, .{}) catch return;
-    defer f.close();
-    const raw = f.readToEndAlloc(alloc, 1024 * 1024) catch return;
+fn applyConfigJsonBytes(alloc: std.mem.Allocator, raw: []const u8, cfg: *CliConfig) void {
     const parsed = std.json.parseFromSlice(SnapCfgDoc, alloc, raw, .{ .ignore_unknown_fields = true }) catch return;
     const doc = parsed.value;
     if (doc.cpus) |c| {
-        if (c.boot_vcpus) |b| cfg.vcpus = std.math.clamp(b, 1, 32);
-        if (c.max_vcpus) |m| cfg.max_vcpus = std.math.clamp(@max(m, cfg.vcpus), 1, 32);
+        if (c.boot_vcpus) |b| cfg.vcpus = std.math.clamp(b, 1, kvm.MAX_VCPUS);
+        if (c.max_vcpus) |m| cfg.max_vcpus = std.math.clamp(@max(m, cfg.vcpus), 1, kvm.MAX_VCPUS);
+        if (c.nested) |n| cfg.nested_kvm = n;
     }
     if (doc.memory) |m| {
         if (m.size) |sz| if (sz >= 1024 * 1024) {
             cfg.memory_mib = sz / (1024 * 1024);
         };
         if (m.shared) |sh| cfg.shared_memory = sh;
+        if (m.hotplug_size) |hs| if (hs >= 1024 * 1024) {
+            cfg.hotplug_mem_mib = hs / (1024 * 1024);
+        };
+    }
+    if (doc.balloon) |b| {
+        cfg.balloon_enable = true;
+        if (b.deflate_on_oom) |d| cfg.balloon_deflate_on_oom = d;
+        if (b.free_page_reporting) |f| cfg.balloon_free_page_reporting = f;
+    }
+    if (doc.payload) |p| {
+        if (p.kernel) |k| cfg.kernel = k;
+        if (p.initramfs) |ir| cfg.initramfs = ir;
+        if (p.cmdline) |cl| cfg.cmdline = cl;
     }
     if (cfg.disks.items.len == 0) {
         if (doc.disks) |ds| {
             for (ds) |d| {
                 const did = d.id orelse "disk";
+                const ro = d.readonly orelse false;
                 cfg.disks.append(.{
                     .path = d.path,
                     .id = did,
                     .serial = d.serial orelse did,
-                    .readonly = d.readonly orelse false,
+                    .readonly = ro,
                     .direct = d.direct orelse false,
+                    .sparse = d.sparse orelse !ro,
                 }) catch {};
             }
         }
@@ -462,11 +557,21 @@ fn loadRestoreConfigJson(alloc: std.mem.Allocator, rdir: []const u8, cfg: *CliCo
     }
 }
 
+fn loadRestoreConfigJson(alloc: std.mem.Allocator, rdir: []const u8, cfg: *CliConfig) void {
+    var pbuf: [256]u8 = undefined;
+    const cpath = std.fmt.bufPrint(&pbuf, "{s}/config.json", .{rdir}) catch return;
+    const f = std.fs.cwd().openFile(cpath, .{}) catch return;
+    defer f.close();
+    const raw = f.readToEndAlloc(alloc, 1024 * 1024) catch return;
+    applyConfigJsonBytes(alloc, raw, cfg);
+}
+
 const VcpuCtx = struct {
     kvm_fd: i32,
     vm_fd: i32,
     vcpu_id: u32,
     num_vcpus: u32,
+    nested_kvm: bool = false,
     boot_target: pvh.BootTarget,
     is_restore: bool,
     prewarm_restore: bool,
@@ -478,6 +583,9 @@ const VcpuCtx = struct {
     mmio_mu: *std.Thread.Mutex,
     mmio: *MmioBus,
     sev_snp: bool = false,
+    snp_igvm: ?*const sev_snp.IgvmParsed = null,
+    snp_vcpus_ready: ?*std.atomic.Value(u32) = null,
+    snp_launch_done: ?*std.atomic.Value(u32) = null,
 };
 
 fn vcpuLoop(ctx: VcpuCtx) void {
@@ -489,7 +597,7 @@ fn vcpuLoop(ctx: VcpuCtx) void {
     defer posix.close(vcpu_fd);
     kvm.vcpuRegisterSelf(ctx.vcpu_id, vcpu_fd);
 
-    kvm.setupCpuid(ctx.kvm_fd, vcpu_fd, ctx.vcpu_id, ctx.num_vcpus) catch {
+    kvm.setupCpuid(ctx.kvm_fd, vcpu_fd, ctx.vcpu_id, ctx.num_vcpus, ctx.nested_kvm) catch {
         kvm.requestShutdown();
         return;
     };
@@ -499,7 +607,16 @@ fn vcpuLoop(ctx: VcpuCtx) void {
     } else if (ctx.is_restore) {
         snap.applyVcpuState(vcpu_fd, ctx.vcpu_id);
     } else if (ctx.sev_snp) {
-        // Initial BSP/AP state is provided by the measured IGVM VMSA
+        // Apply IGVM VP_CONTEXT on BSP before SNP_LAUNCH_FINISH measures all vCPU VMSAs
+        if (ctx.vcpu_id == 0) {
+            if (ctx.snp_igvm) |igvm| sev_snp.applyVpContextToVcpu(vcpu_fd, igvm);
+        }
+        if (ctx.snp_vcpus_ready) |rdy| _ = rdy.fetchAdd(1, .acq_rel);
+        if (ctx.snp_launch_done) |done| {
+            while (done.load(.acquire) == 0 and kvm.g_shutdown.load(.acquire) == 0) {
+                std.time.sleep(100 * std.time.ns_per_us);
+            }
+        }
     } else if (ctx.vcpu_id == 0) {
         pvh.configurePvhBsp(vcpu_fd, ctx.boot_target) catch {
             kvm.requestShutdown();
@@ -683,10 +800,12 @@ pub fn main() !void {
 
     var cfg = CliConfig{
         .disks = std.ArrayList(virtio_blk.DiskSpec).init(alloc),
+        .rate_limit_groups = std.ArrayList(*virtio_blk.SharedRateLimitGroup).init(alloc),
         .fs_devs = std.ArrayList(virtio_fs.FsSpec).init(alloc),
         .landlock_rules = std.ArrayList(sec.LandlockRule).init(alloc),
     };
     defer cfg.disks.deinit();
+    defer cfg.rate_limit_groups.deinit();
     defer cfg.fs_devs.deinit();
     defer cfg.landlock_rules.deinit();
 
@@ -694,7 +813,30 @@ pub fn main() !void {
     while (i < args.len) {
         const flag = args[i];
         if (std.mem.eql(u8, flag, "--version") or std.mem.eql(u8, flag, "-V")) {
-            _ = posix.write(1, "wirevm 0.1.0\n") catch {};
+            _ = posix.write(1, "wirevm 0.4.0\n") catch {};
+            return;
+        } else if (std.mem.eql(u8, flag, "--help") or std.mem.eql(u8, flag, "-h")) {
+            _ = posix.write(1,
+                \\wirevm 0.4.0 - Pure-Zig KVM microVM VMM
+                \\Usage: wirevm [OPTIONS]
+                \\  --kernel <path>           PVH/bzImage Linux kernel
+                \\  --initramfs <path>        Initramfs archive
+                \\  --cmdline <str>           Kernel command line
+                \\  --cpus boot=B,max=M[,nested=on]
+                \\  --memory size=NM[,shared=on|off,hotplug_method=virtio-mem,hotplug_size=NM]
+                \\  --disk path=...,id=...,serial=...,readonly=...,direct=...,sparse=...,rate_limit_group=...
+                \\  --rate-limit-group id=...,bw_size=...,bw_refill_time=...,ops_size=...,ops_refill_time=...
+                \\  --balloon size=0,deflate_on_oom=on,free_page_reporting=on
+                \\  --vsock cid=N,socket=PATH,id=ID
+                \\  --rng src=/dev/urandom
+                \\  --serial null|tty|file=PATH
+                \\  --console off|tty|file=PATH
+                \\  --api-socket [path=]PATH
+                \\  --restore source_url=file://DIR,prefault=on|off,memory_restore_mode=copyonwrite|ExternalUffd,uffd_socket=PATH,resume=true|false,ready_fd=FD
+                \\  --platform sev_snp=on --igvm PATH --host-data HEX --fw-cfg-config ...
+                \\  --seccomp true --landlock --landlock-rules path=PATH,access=rw|ro
+                \\
+            ) catch {};
             return;
         } else if (std.mem.eql(u8, flag, "--event-monitor") and i + 1 < args.len) {
             i += 2;
@@ -710,9 +852,10 @@ pub fn main() !void {
         } else if (std.mem.eql(u8, flag, "--cpus") and i + 1 < args.len) {
             const spec = args[i + 1];
             const b = parseKvSizeMib(spec, "boot") orelse (std.fmt.parseInt(u64, spec, 10) catch 1);
-            cfg.vcpus = @intCast(std.math.clamp(b, 1, 32));
+            cfg.vcpus = @intCast(std.math.clamp(b, 1, kvm.MAX_VCPUS));
             const m = parseKvSizeMib(spec, "max") orelse cfg.vcpus;
-            cfg.max_vcpus = @intCast(std.math.clamp(@max(m, cfg.vcpus), 1, 32));
+            cfg.max_vcpus = @intCast(std.math.clamp(@max(m, cfg.vcpus), 1, kvm.MAX_VCPUS));
+            cfg.nested_kvm = parseKvBool(spec, "nested", false);
             i += 2;
         } else if (std.mem.eql(u8, flag, "--memory") and i + 1 < args.len) {
             const spec = args[i + 1];
@@ -741,6 +884,7 @@ pub fn main() !void {
                     .readonly = ro,
                     .direct = parseKvBool(spec, "direct", false),
                     .sparse = parseKvBool(spec, "sparse", !ro),
+                    .rate_limit_group = parseKvStr(spec, "rate_limit_group"),
                     .rate_limit = .{
                         .bw_size = parseKvSizeMib(spec, "bw_size") orelse 0,
                         .bw_burst = parseKvSizeMib(spec, "bw_one_time_burst") orelse 0,
@@ -773,6 +917,8 @@ pub fn main() !void {
             const spec = args[i + 1];
             const url = parseKvStr(spec, "source_url") orelse spec;
             cfg.restore_dir = if (std.mem.startsWith(u8, url, "file://")) url[7..] else url;
+            cfg.restore_resume = parseKvBool(spec, "resume", true);
+            cfg.restore_prefault = parseKvBool(spec, "prefault", false);
             if (parseKvStr(spec, "ready_fd")) |rfd_s| {
                 cfg.ready_fd = std.fmt.parseInt(i32, rfd_s, 10) catch -1;
             }
@@ -817,22 +963,24 @@ pub fn main() !void {
             i += 2;
         } else if (std.mem.eql(u8, flag, "--rate-limit-group") and i + 1 < args.len) {
             const spec = args[i + 1];
-            const rl = virtio_blk.DiskRateLimit{
-                .bw_size = parseKvSizeMib(spec, "bw_size") orelse 0,
-                .bw_burst = parseKvSizeMib(spec, "bw_one_time_burst") orelse 0,
-                .bw_refill_ms = parseKvSizeMib(spec, "bw_refill_time") orelse 1000,
-                .ops_size = parseKvSizeMib(spec, "ops_size") orelse 0,
-                .ops_burst = parseKvSizeMib(spec, "ops_one_time_burst") orelse 0,
-                .ops_refill_ms = parseKvSizeMib(spec, "ops_refill_time") orelse 1000,
+            const grp = try std.heap.page_allocator.create(virtio_blk.SharedRateLimitGroup);
+            grp.* = .{
+                .id = parseKvStr(spec, "id") orelse "disk0",
+                .bw = virtio_blk.TokenBucket.init(
+                    parseKvSizeMib(spec, "bw_size") orelse 0,
+                    parseKvSizeMib(spec, "bw_one_time_burst") orelse 0,
+                    parseKvSizeMib(spec, "bw_refill_time") orelse 1000,
+                ),
+                .ops = virtio_blk.TokenBucket.init(
+                    parseKvSizeMib(spec, "ops_size") orelse 0,
+                    parseKvSizeMib(spec, "ops_one_time_burst") orelse 0,
+                    parseKvSizeMib(spec, "ops_refill_time") orelse 1000,
+                ),
             };
-            for (cfg.disks.items) |*d| {
-                if (!d.readonly and d.rate_limit.bw_size == 0 and d.rate_limit.ops_size == 0) {
-                    d.rate_limit = rl;
-                }
-            }
+            try cfg.rate_limit_groups.append(grp);
             i += 2;
         } else if (std.mem.eql(u8, flag, "--hotplug-slots") and i + 1 < args.len) {
-            cfg.hotplug_slots = std.fmt.parseInt(u32, args[i + 1], 10) catch 0;
+            cfg.hotplug_slots = std.fmt.parseInt(u32, args[i + 1], 10) catch 4;
             i += 2;
         } else if (std.mem.eql(u8, flag, "--zygote") and i + 1 < args.len) {
             cfg.zygote_socket = args[i + 1];
@@ -860,9 +1008,18 @@ pub fn main() !void {
             i += 2;
         } else if (std.mem.eql(u8, flag, "--balloon")) {
             cfg.balloon_enable = true;
-            i += 1;
+            if (i + 1 < args.len and !std.mem.startsWith(u8, args[i + 1], "--")) {
+                const bspec = args[i + 1];
+                cfg.balloon_deflate_on_oom = parseKvBool(bspec, "deflate_on_oom", true);
+                cfg.balloon_free_page_reporting = parseKvBool(bspec, "free_page_reporting", true);
+                i += 2;
+            } else {
+                i += 1;
+            }
         } else if (std.mem.eql(u8, flag, "--platform") and i + 1 < args.len) {
-            cfg.sev_snp = parseKvBool(args[i + 1], "sev_snp", false);
+            const pspec = args[i + 1];
+            cfg.sev_snp = parseKvBool(pspec, "sev_snp", false) or
+                (if (parseKvStr(pspec, "vm_type")) |vt| std.mem.eql(u8, vt, "sev_snp") else false);
             i += 2;
         } else if (std.mem.eql(u8, flag, "--igvm") and i + 1 < args.len) {
             cfg.igvm_path = args[i + 1];
@@ -891,12 +1048,34 @@ pub fn main() !void {
         }
     }
 
+    // Bind shared --rate-limit-group buckets to disks after full CLI parse
+    for (cfg.disks.items) |*d| {
+        if (d.rate_limit_group) |gid| {
+            for (cfg.rate_limit_groups.items) |grp| {
+                if (std.mem.eql(u8, grp.id, gid)) {
+                    d.shared_bw = &grp.bw;
+                    d.shared_ops = &grp.ops;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (cfg.sev_snp) {
+        // Fail-closed 1.0x confidential memory invariant: no balloon, no hotplug, no shared RAM, no snapshot restore
+        if (cfg.balloon_enable or cfg.hotplug_mem_mib > 0 or cfg.shared_memory or cfg.restore_dir != null) {
+            std.debug.print("wirevm: sev_snp requires 1.0x private memory (no balloon, hotplug, shared memory, or restore)\n", .{});
+            std.process.exit(2);
+        }
+        cfg.hotplug_slots = 0;
+    }
+
     if (cfg.kernel == null and cfg.restore_dir == null and !cfg.prewarm_restore and cfg.zygote_socket == null and cfg.receive_migration == null) {
         if (cfg.api_socket) |ap| {
-            try runBareVmmMode(ap, cfg.seccomp_enable);
+            try runBareVmmMode(ap, cfg.seccomp_enable, cfg.landlock_enable);
             return;
         }
-        std.debug.print("usage: wirevm --kernel <vmlinux> [--initramfs <cpio.gz>] [--cpus boot=N,max=M] [--memory size=NM] [--disk ...] [--vsock ...] [--fs ...] [--net ...] [--rng ...] [--api-socket ...] [--restore ...] [--prewarm-restore] [--zygote <sock>]\n", .{});
+        std.debug.print("usage: wirevm --kernel <vmlinux> [--initramfs <cpio.gz>] [--cpus boot=N,max=M] [--memory size=NM] [--disk ...] [--vsock ...] [--fs ...] [--net ...] [--rng ...] [--api-socket ...] [--restore ...ready_fd=FD] [--prewarm-restore] [--zygote <sock>]\n", .{});
         std.process.exit(2);
     }
 
@@ -937,7 +1116,7 @@ pub fn main() !void {
                 break :blk if (cfg.restore_uffd)
                     try snap.mmapMemoryUffdOrCow(mp, mem_size)
                 else
-                    try snap.mmapMemoryCow(mp, mem_size);
+                    try snap.mmapMemoryCowOpts(mp, mem_size, cfg.restore_prefault);
             }
             const mfd_r = linux.memfd_create("wirevm-guest-ram", linux.MFD.CLOEXEC);
             if (linux.E.init(mfd_r) == .SUCCESS) {
@@ -1010,28 +1189,39 @@ pub fn main() !void {
     defer bus.disks.deinit();
     defer bus.fs_devs.deinit();
 
-    for (cfg.disks.items, 0..) |ds, di| {
-        const slot: u32 = @intCast(di);
+    for (cfg.disks.items) |ds| {
+        const slot = bus.allocSlot();
         try bus.disks.append(try virtio_blk.VirtioBlk.open(alloc, ds, slot, kvm.VIRTIO_MMIO_BASE_IRQ + slot));
     }
     if (cfg.rng_src) |rsrc| {
-        const slot = bus.totalSlots() - bus.spare_disk_slots;
+        const slot = bus.allocSlot();
+        bus.rng_slot = slot;
         bus.rng = try virtio.VirtioRng.open(rsrc, kvm.VIRTIO_MMIO_BASE_IRQ + slot);
     }
     if (cfg.vsock) |vs| {
-        const slot = bus.totalSlots() - bus.spare_disk_slots;
+        const slot = bus.allocSlot();
+        bus.vsock_slot = slot;
         bus.vsock = virtio_vsock.VirtioVsock.init(alloc, vs, slot, kvm.VIRTIO_MMIO_BASE_IRQ + slot);
     }
-    for (cfg.fs_devs.items) |fs_spec| {
-        const slot = bus.totalSlots() - bus.spare_disk_slots;
-        try bus.fs_devs.append(try virtio_fs.VirtioFs.open(fs_spec, slot, kvm.VIRTIO_MMIO_BASE_IRQ + slot, memfd, guest_mem));
+    if (cfg.fs_devs.items.len > 0) {
+        bus.fs_base_slot = bus.next_slot;
+        for (cfg.fs_devs.items) |fs_spec| {
+            const slot = bus.allocSlot();
+            try bus.fs_devs.append(try virtio_fs.VirtioFs.open(fs_spec, slot, kvm.VIRTIO_MMIO_BASE_IRQ + slot, memfd, guest_mem));
+        }
     }
     if (cfg.balloon_enable) {
-        const slot = bus.totalSlots() - bus.spare_disk_slots;
-        bus.balloon = virtio.VirtioBalloon.init(kvm.VIRTIO_MMIO_BASE_IRQ + slot);
+        const slot = bus.allocSlot();
+        bus.balloon_slot = slot;
+        bus.balloon = virtio.VirtioBalloon.initWithOptions(
+            kvm.VIRTIO_MMIO_BASE_IRQ + slot,
+            cfg.balloon_deflate_on_oom,
+            cfg.balloon_free_page_reporting,
+        );
     }
     if (cfg.hotplug_mem_mib > 0) {
-        const slot = bus.totalSlots() - bus.spare_disk_slots;
+        const slot = bus.allocSlot();
+        bus.vmem_slot = slot;
         const hp_gpa: u64 = if (mem_size > kvm.PCI_MMIO_HOLE_START)
             (kvm.PCI_MMIO_HOLE_END + (mem_size - kvm.PCI_MMIO_HOLE_START) + virtio.VirtioMem.BLOCK_SIZE - 1) & ~(virtio.VirtioMem.BLOCK_SIZE - 1)
         else
@@ -1039,15 +1229,18 @@ pub fn main() !void {
         bus.vmem = try virtio.VirtioMem.init(alloc, kvm.VIRTIO_MMIO_BASE_IRQ + slot, vm_fd, 4, hp_gpa, cfg.hotplug_mem_mib * 1024 * 1024);
     }
     if (cfg.console_tty) {
-        const slot = bus.totalSlots() - bus.spare_disk_slots;
+        const slot = bus.allocSlot();
+        bus.console_slot = slot;
         bus.console = virtio.VirtioConsole.init(kvm.VIRTIO_MMIO_BASE_IRQ + slot, 1);
     } else if (cfg.console_file) |cf| {
         const cfd = try posix.open(cf, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600);
-        const slot = bus.totalSlots() - bus.spare_disk_slots;
+        const slot = bus.allocSlot();
+        bus.console_slot = slot;
         bus.console = virtio.VirtioConsole.init(kvm.VIRTIO_MMIO_BASE_IRQ + slot, cfd);
     }
     if (cfg.net_spec) |ns| {
-        const slot = bus.totalSlots() - bus.spare_disk_slots;
+        const slot = bus.allocSlot();
+        bus.net_slot = slot;
         bus.net = try virtio_net.VirtioNet.open(ns, slot, kvm.VIRTIO_MMIO_BASE_IRQ + slot);
     }
     if (cfg.vfio_device) |vpath| {
@@ -1063,6 +1256,10 @@ pub fn main() !void {
     var is_restore = false;
     var num_vcpus = cfg.vcpus;
     var max_vcpus = @max(cfg.vcpus, cfg.max_vcpus);
+    var snp_sev_fd: i32 = -1;
+    var snp_host_data: [32]u8 = .{0} ** 32;
+    var snp_parsed_igvm: ?sev_snp.IgvmParsed = null;
+    defer if (snp_parsed_igvm) |*ig| ig.deinit(alloc);
 
     if (cfg.prewarm_restore) {
         is_restore = true;
@@ -1086,6 +1283,8 @@ pub fn main() !void {
     } else if (cfg.sev_snp) {
         try acpi.writeAcpiTables(guest_mem, num_vcpus, max_vcpus, bus.totalSlots());
         if (cfg.fw_cfg_enable) {
+            try fw_cfg_dev.populateE820(mem_size);
+            try fw_cfg_dev.populateAcpiFromGuest(guest_mem, acpi.ACPI_RSDP_GPA, acpi.ACPI_RSDP_GPA + 0x40, 0x2000);
             if (cfg.kernel) |kp| {
                 const kf = try std.fs.cwd().openFile(kp, .{});
                 defer kf.close();
@@ -1100,20 +1299,19 @@ pub fn main() !void {
             }
         }
         const igvm_p = cfg.igvm_path orelse return error.MissingIgvm;
-        var parsed_igvm = try sev_snp.loadIgvmFile(alloc, igvm_p);
-        defer parsed_igvm.deinit(alloc);
-        const hdata: [32]u8 = if (cfg.host_data_hex) |hx| try sev_snp.parseHostDataHex(hx) else .{0} ** 32;
-        try sev_snp.launchSevSnpVm(vm_fd, guest_mem, &parsed_igvm, num_vcpus, hdata);
+        snp_parsed_igvm = try sev_snp.loadIgvmFile(alloc, igvm_p);
+        if (cfg.host_data_hex) |hx| snp_host_data = try sev_snp.parseHostDataHex(hx);
+        snp_sev_fd = try sev_snp.beginSevSnpLaunch(vm_fd, guest_mem, &snp_parsed_igvm.?, num_vcpus);
     } else {
         try acpi.writeAcpiTables(guest_mem, num_vcpus, max_vcpus, bus.totalSlots());
         boot_target = try pvh.loadPvhKernel(guest_mem, cfg.kernel.?, cfg.initramfs, cfg.cmdline);
     }
 
-    const config_json = try buildConfigJson(alloc, &cfg);
-    defer alloc.free(config_json);
+    const config_json = try buildConfigJson(std.heap.page_allocator, &cfg, &bus);
+    defer std.heap.page_allocator.free(config_json);
 
     if (cfg.jailer) |j| {
-        _ = sec.applyJailer(j);
+        if (!sec.applyJailer(j)) return error.JailerFailed;
     } else {
         sec.applyProcessHardening();
     }
@@ -1121,15 +1319,17 @@ pub fn main() !void {
         if (cfg.vsock) |vs| {
             try cfg.landlock_rules.append(.{ .path = parentDirOf(vs.socket_path), .allow_write = true });
         }
-        _ = sec.applyLandlock(cfg.landlock_rules.items);
+        if (!sec.applyLandlock(cfg.landlock_rules.items)) return error.LandlockFailed;
     }
     if (cfg.seccomp_enable) {
-        _ = sec.applySeccomp();
+        if (!sec.applySeccomp()) return error.SeccompFailed;
     }
 
     const mmap_size: usize = try kvm.ioctl(kvm_fd, kvm.KVM_GET_VCPU_MMAP_SIZE, 0);
     kvm.vcpuSignalsInit(num_vcpus, max_vcpus);
-    if (cfg.prewarm_restore) kvm.setPaused(true);
+    if (cfg.prewarm_restore or (cfg.restore_dir != null and !cfg.restore_resume)) {
+        kvm.setPaused(true);
+    }
 
     var serial_mu = std.Thread.Mutex{};
     var mmio_mu = std.Thread.Mutex{};
@@ -1139,9 +1339,12 @@ pub fn main() !void {
     const CbState = struct {
         mmio_mu: *std.Thread.Mutex,
         bus: *MmioBus,
+        cfg: *CliConfig,
         vm_fd: i32,
         guest_mem: kvm.GuestMem,
         alloc: std.mem.Allocator,
+        cached_cfg_json: []u8 = &.{},
+
         fn save(ptr: *anyopaque) void {
             const s: *@This() = @ptrCast(@alignCast(ptr));
             s.mmio_mu.lock();
@@ -1154,30 +1357,60 @@ pub fn main() !void {
             defer s.mmio_mu.unlock();
             s.bus.restoreFromSnapshot(s.vm_fd, s.guest_mem);
         }
-        fn addDisk(ptr: *anyopaque, path: []const u8, id: []const u8, ser_str: []const u8) bool {
+        fn addDisk(ptr: *anyopaque, opts: api.AddDiskOpts) bool {
             const s: *@This() = @ptrCast(@alignCast(ptr));
             s.mmio_mu.lock();
             defer s.mmio_mu.unlock();
             if (s.bus.spare_disk_slots == 0) return false;
-            const slot: u32 = @intCast(s.bus.disks.items.len);
-            const pdup = s.alloc.dupe(u8, path) catch return false;
-            const idup = s.alloc.dupe(u8, id) catch return false;
-            const sdup = s.alloc.dupe(u8, ser_str) catch return false;
-            const blk = virtio_blk.VirtioBlk.open(s.alloc, .{ .path = pdup, .id = idup, .serial = sdup }, slot, kvm.VIRTIO_MMIO_BASE_IRQ + slot) catch return false;
+            const slot = s.bus.allocSlot();
+            s.bus.spare_disk_slots -= 1;
+            const pdup = s.alloc.dupe(u8, opts.path) catch return false;
+            const idup = s.alloc.dupe(u8, opts.id) catch return false;
+            const sdup = s.alloc.dupe(u8, opts.serial) catch return false;
+            const blk = virtio_blk.VirtioBlk.open(s.alloc, .{
+                .path = pdup,
+                .id = idup,
+                .serial = sdup,
+                .readonly = opts.readonly,
+                .direct = opts.direct,
+                .sparse = opts.sparse,
+                .rate_limit = opts.rate_limit,
+            }, slot, kvm.VIRTIO_MMIO_BASE_IRQ + slot) catch return false;
             const w0 = blk.workers[0];
             const w1 = blk.workers[1];
             s.bus.disks.append(blk) catch return false;
-            s.bus.spare_disk_slots -= 1;
             if (std.Thread.spawn(.{ .stack_size = 512 * 1024 }, virtio_blk.blkWorkerLoop, .{w0})) |t| t.detach() else |_| {}
             if (std.Thread.spawn(.{ .stack_size = 512 * 1024 }, virtio_blk.blkWorkerLoop, .{w1})) |t| t.detach() else |_| {}
             return true;
         }
-        fn resizeBalloon(ptr: *anyopaque, mib: u64) bool {
+        fn resizeDisk(ptr: *anyopaque, id: []const u8, new_size: u64) bool {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            s.mmio_mu.lock();
+            defer s.mmio_mu.unlock();
+            for (s.bus.disks.items) |*d| {
+                if (std.mem.eql(u8, d.id, id)) return d.resizeDisk(s.vm_fd, new_size);
+            }
+            return false;
+        }
+        fn removeDevice(ptr: *anyopaque, id: []const u8) bool {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            s.mmio_mu.lock();
+            defer s.mmio_mu.unlock();
+            for (s.bus.disks.items, 0..) |*d, idx| {
+                if (std.mem.eql(u8, d.id, id)) {
+                    d.detach();
+                    _ = s.bus.disks.swapRemove(idx);
+                    return true;
+                }
+            }
+            return false;
+        }
+        fn resizeBalloonBytes(ptr: *anyopaque, bytes: u64) bool {
             const s: *@This() = @ptrCast(@alignCast(ptr));
             s.mmio_mu.lock();
             defer s.mmio_mu.unlock();
             if (s.bus.balloon) |*b| {
-                b.setTargetMib(s.vm_fd, mib);
+                b.setTargetBytes(s.vm_fd, bytes);
                 return true;
             }
             return false;
@@ -1192,10 +1425,32 @@ pub fn main() !void {
             }
             return false;
         }
+        fn getMemActual(ptr: *anyopaque) u64 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            s.mmio_mu.lock();
+            defer s.mmio_mu.unlock();
+            return s.bus.memoryActualSize(s.guest_mem.size);
+        }
+        fn getCounters(ptr: *anyopaque, buf: []u8) []const u8 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            s.mmio_mu.lock();
+            defer s.mmio_mu.unlock();
+            return s.bus.formatCountersJson(buf);
+        }
+        fn getConfigJson(ptr: *anyopaque) []const u8 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            s.mmio_mu.lock();
+            defer s.mmio_mu.unlock();
+            const fresh = buildConfigJson(s.alloc, s.cfg, s.bus) catch return s.cached_cfg_json;
+            if (s.cached_cfg_json.len > 0) s.alloc.free(s.cached_cfg_json);
+            s.cached_cfg_json = fresh;
+            return fresh;
+        }
     };
     var cb_state = CbState{
         .mmio_mu = &mmio_mu,
         .bus = &bus,
+        .cfg = &cfg,
         .vm_fd = vm_fd,
         .guest_mem = guest_mem,
         .alloc = std.heap.page_allocator,
@@ -1215,8 +1470,13 @@ pub fn main() !void {
             .save_mmio = CbState.save,
             .restore_mmio = CbState.restore,
             .add_disk = CbState.addDisk,
-            .resize_balloon = CbState.resizeBalloon,
+            .resize_disk = CbState.resizeDisk,
+            .remove_device = CbState.removeDevice,
+            .resize_balloon_bytes = CbState.resizeBalloonBytes,
             .resize_mem = CbState.resizeMem,
+            .get_memory_actual_size = CbState.getMemActual,
+            .get_counters_json = CbState.getCounters,
+            .get_config_json = CbState.getConfigJson,
         },
     };
     if (api_listen_fd >= 0) {
@@ -1237,12 +1497,17 @@ pub fn main() !void {
         try threads.append(try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, virtio_blk.blkWorkerLoop, .{d.workers[1]}));
     }
 
+    var snp_vcpus_ready = std.atomic.Value(u32).init(0);
+    var snp_launch_done = std.atomic.Value(u32).init(0);
+    const snp_igvm_ptr: ?*const sev_snp.IgvmParsed = if (snp_parsed_igvm) |*ig| ig else null;
+
     for (1..max_vcpus) |id| {
         try threads.append(try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, vcpuLoop, .{VcpuCtx{
             .kvm_fd = kvm_fd,
             .vm_fd = vm_fd,
             .vcpu_id = @intCast(id),
             .num_vcpus = max_vcpus,
+            .nested_kvm = cfg.nested_kvm,
             .boot_target = boot_target,
             .is_restore = is_restore,
             .prewarm_restore = cfg.prewarm_restore,
@@ -1254,32 +1519,73 @@ pub fn main() !void {
             .mmio_mu = &mmio_mu,
             .mmio = &bus,
             .sev_snp = cfg.sev_snp,
+            .snp_igvm = snp_igvm_ptr,
+            .snp_vcpus_ready = if (cfg.sev_snp) &snp_vcpus_ready else null,
+            .snp_launch_done = if (cfg.sev_snp) &snp_launch_done else null,
         }}));
     }
 
-    if (cfg.ready_fd >= 0) {
-        const sig = std.mem.asBytes(&@as(u64, 1));
-        _ = posix.write(cfg.ready_fd, sig) catch {};
-        posix.close(cfg.ready_fd);
-    }
+    // For SEV-SNP, spawn vCPU 0 in a helper thread so main() can wait for all vCPUs
+    // to be created and configured with VP_CONTEXT, then call KVM_SEV_SNP_LAUNCH_FINISH.
+    if (cfg.sev_snp and snp_sev_fd >= 0) {
+        try threads.append(try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, vcpuLoop, .{VcpuCtx{
+            .kvm_fd = kvm_fd,
+            .vm_fd = vm_fd,
+            .vcpu_id = 0,
+            .num_vcpus = max_vcpus,
+            .nested_kvm = cfg.nested_kvm,
+            .boot_target = boot_target,
+            .is_restore = is_restore,
+            .prewarm_restore = cfg.prewarm_restore,
+            .mmap_size = mmap_size,
+            .guest_mem = guest_mem,
+            .serial_mu = &serial_mu,
+            .ser = &ser,
+            .fw_cfg_dev = &fw_cfg_dev,
+            .mmio_mu = &mmio_mu,
+            .mmio = &bus,
+            .sev_snp = true,
+            .snp_igvm = snp_igvm_ptr,
+            .snp_vcpus_ready = &snp_vcpus_ready,
+            .snp_launch_done = &snp_launch_done,
+        }}));
+        while (snp_vcpus_ready.load(.acquire) < max_vcpus and kvm.g_shutdown.load(.acquire) == 0) {
+            std.time.sleep(100 * std.time.ns_per_us);
+        }
+        try sev_snp.finishSevSnpLaunch(vm_fd, snp_sev_fd, snp_host_data);
+        snp_sev_fd = -1;
+        snp_launch_done.store(1, .release);
+        if (cfg.ready_fd >= 0) {
+            const sig = std.mem.asBytes(&@as(u64, 1));
+            _ = posix.write(cfg.ready_fd, sig) catch {};
+            posix.close(cfg.ready_fd);
+        }
+    } else {
+        if (cfg.ready_fd >= 0) {
+            const sig = std.mem.asBytes(&@as(u64, 1));
+            _ = posix.write(cfg.ready_fd, sig) catch {};
+            posix.close(cfg.ready_fd);
+        }
 
-    vcpuLoop(.{
-        .kvm_fd = kvm_fd,
-        .vm_fd = vm_fd,
-        .vcpu_id = 0,
-        .num_vcpus = max_vcpus,
-        .boot_target = boot_target,
-        .is_restore = is_restore,
-        .prewarm_restore = cfg.prewarm_restore,
-        .mmap_size = mmap_size,
-        .guest_mem = guest_mem,
-        .serial_mu = &serial_mu,
-        .ser = &ser,
-        .fw_cfg_dev = &fw_cfg_dev,
-        .mmio_mu = &mmio_mu,
-        .mmio = &bus,
-        .sev_snp = cfg.sev_snp,
-    });
+        vcpuLoop(.{
+            .kvm_fd = kvm_fd,
+            .vm_fd = vm_fd,
+            .vcpu_id = 0,
+            .num_vcpus = max_vcpus,
+            .nested_kvm = cfg.nested_kvm,
+            .boot_target = boot_target,
+            .is_restore = is_restore,
+            .prewarm_restore = cfg.prewarm_restore,
+            .mmap_size = mmap_size,
+            .guest_mem = guest_mem,
+            .serial_mu = &serial_mu,
+            .ser = &ser,
+            .fw_cfg_dev = &fw_cfg_dev,
+            .mmio_mu = &mmio_mu,
+            .mmio = &bus,
+            .sev_snp = false,
+        });
+    }
 
     for (threads.items) |th| th.join();
     for (bus.disks.items) |d| {
@@ -1321,7 +1627,7 @@ const BareCreateDoc = struct {
     landlock_rules: ?[]const SnapCfgLlRule = null,
 };
 
-fn runBareVmmMode(api_sock: []const u8, seccomp_enable: bool) !void {
+fn runBareVmmMode(api_sock: []const u8, seccomp_enable: bool, landlock_enable: bool) !void {
     const alloc = std.heap.page_allocator;
     const kvm_fd = try posix.open("/dev/kvm", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
     defer posix.close(kvm_fd);
@@ -1331,7 +1637,9 @@ fn runBareVmmMode(api_sock: []const u8, seccomp_enable: bool) !void {
     const listen_fd = try api.unixListen(api_sock);
 
     sec.applyProcessHardening();
-    if (seccomp_enable) _ = sec.applySeccomp();
+    if (seccomp_enable) {
+        if (!sec.applySeccomp()) return error.SeccompFailed;
+    }
 
     var serial_mu = std.Thread.Mutex{};
     var mmio_mu = std.Thread.Mutex{};
@@ -1341,6 +1649,7 @@ fn runBareVmmMode(api_sock: []const u8, seccomp_enable: bool) !void {
     var bus = MmioBus{
         .disks = std.ArrayList(virtio_blk.VirtioBlk).init(alloc),
         .fs_devs = std.ArrayList(virtio_fs.VirtioFs).init(alloc),
+        .spare_disk_slots = 4,
     };
     defer bus.disks.deinit();
     defer bus.fs_devs.deinit();
@@ -1350,29 +1659,173 @@ fn runBareVmmMode(api_sock: []const u8, seccomp_enable: bool) !void {
         kvm_fd: i32,
         vm_fd: i32,
         mmap_size: usize,
+        landlock_enable: bool,
+        nested_kvm: bool = false,
         boot_target: pvh.BootTarget = .{ .entry_gpa = 0 },
         serial_mu: *std.Thread.Mutex,
         ser: *serial.Serial16550,
         fw_cfg_dev: *fw_cfg.FwCfg,
         mmio_mu: *std.Thread.Mutex,
         bus: *MmioBus,
+        cfg: CliConfig,
+        cached_cfg_json: []u8 = &.{},
         api_ctx: *api.ApiCtx = undefined,
         vcpu_threads: std.ArrayList(std.Thread),
 
-        fn noop(_: *anyopaque) void {}
-        fn denyDisk(_: *anyopaque, _: []const u8, _: []const u8, _: []const u8) bool { return false; }
-        fn denyBalloon(_: *anyopaque, _: u64) bool { return false; }
+        fn saveMmio(ptr: *anyopaque) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            s.mmio_mu.lock();
+            defer s.mmio_mu.unlock();
+            s.bus.saveToSnapshot();
+        }
+        fn restoreMmio(ptr: *anyopaque) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            s.mmio_mu.lock();
+            defer s.mmio_mu.unlock();
+            s.bus.restoreFromSnapshot(s.vm_fd, s.api_ctx.guest_mem);
+        }
+        fn addDisk(ptr: *anyopaque, opts: api.AddDiskOpts) bool {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            s.mmio_mu.lock();
+            defer s.mmio_mu.unlock();
+            if (s.bus.spare_disk_slots == 0) return false;
+            const slot = s.bus.allocSlot();
+            s.bus.spare_disk_slots -= 1;
+            const pdup = s.alloc.dupe(u8, opts.path) catch return false;
+            const idup = s.alloc.dupe(u8, opts.id) catch return false;
+            const sdup = s.alloc.dupe(u8, opts.serial) catch return false;
+            const blk = virtio_blk.VirtioBlk.open(s.alloc, .{
+                .path = pdup,
+                .id = idup,
+                .serial = sdup,
+                .readonly = opts.readonly,
+                .direct = opts.direct,
+                .sparse = opts.sparse,
+                .rate_limit = opts.rate_limit,
+            }, slot, kvm.VIRTIO_MMIO_BASE_IRQ + slot) catch return false;
+            const w0 = blk.workers[0];
+            const w1 = blk.workers[1];
+            s.bus.disks.append(blk) catch return false;
+            if (std.Thread.spawn(.{ .stack_size = 512 * 1024 }, virtio_blk.blkWorkerLoop, .{w0})) |t| t.detach() else |_| {}
+            if (std.Thread.spawn(.{ .stack_size = 512 * 1024 }, virtio_blk.blkWorkerLoop, .{w1})) |t| t.detach() else |_| {}
+            return true;
+        }
+        fn resizeDisk(ptr: *anyopaque, id: []const u8, new_size: u64) bool {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            s.mmio_mu.lock();
+            defer s.mmio_mu.unlock();
+            for (s.bus.disks.items) |*d| {
+                if (std.mem.eql(u8, d.id, id)) return d.resizeDisk(s.vm_fd, new_size);
+            }
+            return false;
+        }
+        fn removeDevice(ptr: *anyopaque, id: []const u8) bool {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            s.mmio_mu.lock();
+            defer s.mmio_mu.unlock();
+            for (s.bus.disks.items, 0..) |*d, idx| {
+                if (std.mem.eql(u8, d.id, id)) {
+                    d.detach();
+                    _ = s.bus.disks.swapRemove(idx);
+                    return true;
+                }
+            }
+            return false;
+        }
+        fn resizeBalloonBytes(ptr: *anyopaque, bytes: u64) bool {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            s.mmio_mu.lock();
+            defer s.mmio_mu.unlock();
+            if (s.bus.balloon) |*b| {
+                b.setTargetBytes(s.vm_fd, bytes);
+                return true;
+            }
+            return false;
+        }
+        fn resizeMem(ptr: *anyopaque, desired_ram: u64) bool {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            s.mmio_mu.lock();
+            defer s.mmio_mu.unlock();
+            if (s.bus.vmem) |*vm| {
+                const delta = if (desired_ram > s.api_ctx.guest_mem.size) desired_ram - s.api_ctx.guest_mem.size else 0;
+                return vm.setRequestedSize(s.vm_fd, delta);
+            }
+            return false;
+        }
+        fn getMemActual(ptr: *anyopaque) u64 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            s.mmio_mu.lock();
+            defer s.mmio_mu.unlock();
+            return s.bus.memoryActualSize(s.api_ctx.guest_mem.size);
+        }
+        fn getCounters(ptr: *anyopaque, buf: []u8) []const u8 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            s.mmio_mu.lock();
+            defer s.mmio_mu.unlock();
+            return s.bus.formatCountersJson(buf);
+        }
+        fn getConfigJson(ptr: *anyopaque) []const u8 {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            s.mmio_mu.lock();
+            defer s.mmio_mu.unlock();
+            const fresh = buildConfigJson(s.alloc, &s.cfg, s.bus) catch return s.cached_cfg_json;
+            if (s.cached_cfg_json.len > 0) s.alloc.free(s.cached_cfg_json);
+            s.cached_cfg_json = fresh;
+            return fresh;
+        }
+
+        fn populateDevicesFromCfg(s: *@This(), mem_size: u64) bool {
+            for (s.cfg.disks.items) |d| {
+                const slot = s.bus.allocSlot();
+                const blk = virtio_blk.VirtioBlk.open(s.alloc, d, slot, kvm.VIRTIO_MMIO_BASE_IRQ + slot) catch return false;
+                s.bus.disks.append(blk) catch return false;
+            }
+            if (s.cfg.rng_src) |rsrc| {
+                const slot = s.bus.allocSlot();
+                s.bus.rng_slot = slot;
+                s.bus.rng = virtio.VirtioRng.open(rsrc, kvm.VIRTIO_MMIO_BASE_IRQ + slot) catch null;
+            }
+            if (s.cfg.vsock) |v| {
+                const slot = s.bus.allocSlot();
+                s.bus.vsock_slot = slot;
+                s.bus.vsock = virtio_vsock.VirtioVsock.init(s.alloc, v, slot, kvm.VIRTIO_MMIO_BASE_IRQ + slot);
+            }
+            if (s.cfg.balloon_enable) {
+                const slot = s.bus.allocSlot();
+                s.bus.balloon_slot = slot;
+                s.bus.balloon = virtio.VirtioBalloon.initWithOptions(
+                    kvm.VIRTIO_MMIO_BASE_IRQ + slot,
+                    s.cfg.balloon_deflate_on_oom,
+                    s.cfg.balloon_free_page_reporting,
+                );
+            }
+            if (s.cfg.hotplug_mem_mib > 0) {
+                const slot = s.bus.allocSlot();
+                s.bus.vmem_slot = slot;
+                const hp_gpa: u64 = if (mem_size > kvm.PCI_MMIO_HOLE_START)
+                    (kvm.PCI_MMIO_HOLE_END + (mem_size - kvm.PCI_MMIO_HOLE_START) + virtio.VirtioMem.BLOCK_SIZE - 1) & ~(virtio.VirtioMem.BLOCK_SIZE - 1)
+                else
+                    kvm.PCI_MMIO_HOLE_END;
+                s.bus.vmem = virtio.VirtioMem.init(s.alloc, kvm.VIRTIO_MMIO_BASE_IRQ + slot, s.vm_fd, 4, hp_gpa, s.cfg.hotplug_mem_mib * 1024 * 1024) catch null;
+            }
+            if (s.landlock_enable or s.cfg.landlock_enable) {
+                var rules = std.ArrayList(sec.LandlockRule).init(s.alloc);
+                defer rules.deinit();
+                for (s.cfg.landlock_rules.items) |r| rules.append(r) catch {};
+                if (s.cfg.vsock) |v| rules.append(.{ .path = parentDirOf(v.socket_path), .allow_write = true }) catch {};
+                if (!sec.applyLandlock(rules.items)) return false;
+            }
+            return true;
+        }
 
         fn vmCreate(ptr: *anyopaque, body: []const u8) bool {
             const s: *@This() = @ptrCast(@alignCast(ptr));
-            const parsed = std.json.parseFromSlice(BareCreateDoc, s.alloc, body, .{ .ignore_unknown_fields = true }) catch return false;
-            const doc = parsed.value;
-            const num_vcpus: u32 = if (doc.cpus) |c| std.math.clamp(c.boot_vcpus orelse 1, 1, 32) else 1;
-            const max_vcpus: u32 = if (doc.cpus) |c| std.math.clamp(@max(c.max_vcpus orelse num_vcpus, num_vcpus), 1, 32) else num_vcpus;
-            const mem_size: u64 = if (doc.memory) |m| (m.size orelse 256 * 1024 * 1024) else 256 * 1024 * 1024;
-            const pay = doc.payload orelse return false;
-            const kpath = pay.kernel orelse return false;
-            const cmdline = pay.cmdline orelse "console=ttyS0 quiet";
+            applyConfigJsonBytes(s.alloc, body, &s.cfg);
+            const num_vcpus = s.cfg.vcpus;
+            const max_vcpus = @max(s.cfg.max_vcpus, num_vcpus);
+            const mem_size: u64 = s.cfg.memory_mib * 1024 * 1024;
+            const kpath = s.cfg.kernel orelse return false;
+            s.nested_kvm = s.cfg.nested_kvm;
 
             const m = linux.mmap(null, @intCast(mem_size), linux.PROT.READ | linux.PROT.WRITE, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
             if (linux.E.init(m) != .SUCCESS) return false;
@@ -1382,50 +1835,11 @@ fn runBareVmmMode(api_sock: []const u8, seccomp_enable: bool) !void {
 
             kvm.registerGuestMemory(s.vm_fd, ram, mem_size, true) catch return false;
             kvm.initVmX86(s.vm_fd) catch return false;
-
             const gm = kvm.GuestMem{ .base = ram, .size = mem_size };
-            if (doc.disks) |ds| {
-                for (ds, 0..) |d, di| {
-                    const slot: u32 = @intCast(di);
-                    const did = d.id orelse "disk";
-                    const blk = virtio_blk.VirtioBlk.open(s.alloc, .{
-                        .path = d.path,
-                        .id = did,
-                        .serial = d.serial orelse did,
-                        .readonly = d.readonly orelse false,
-                        .direct = d.direct orelse false,
-                    }, slot, kvm.VIRTIO_MMIO_BASE_IRQ + slot) catch return false;
-                    s.bus.disks.append(blk) catch return false;
-                }
-            }
-            if (doc.rng) |r| {
-                const slot = s.bus.totalSlots();
-                s.bus.rng = virtio.VirtioRng.open(r.src orelse "/dev/urandom", kvm.VIRTIO_MMIO_BASE_IRQ + slot) catch null;
-            }
-            if (doc.vsock) |v| {
-                const slot = s.bus.totalSlots();
-                s.bus.vsock = virtio_vsock.VirtioVsock.init(s.alloc, .{
-                    .cid = v.cid,
-                    .socket_path = v.socket,
-                    .id = v.id orelse "cw-vsock",
-                }, slot, kvm.VIRTIO_MMIO_BASE_IRQ + slot);
-            }
-            acpi.writeAcpiTables(gm, num_vcpus, max_vcpus, s.bus.totalSlots()) catch return false;
-            s.boot_target = pvh.loadPvhKernel(gm, kpath, pay.initramfs, cmdline) catch return false;
+            if (!s.populateDevicesFromCfg(mem_size)) return false;
 
-            if (doc.landlock_enable orelse false) {
-                var rules = std.ArrayList(sec.LandlockRule).init(s.alloc);
-                defer rules.deinit();
-                if (doc.landlock_rules) |rl| {
-                    for (rl) |r| {
-                        rules.append(.{ .path = r.path, .allow_write = std.mem.eql(u8, r.access orelse "ro", "rw") }) catch {};
-                    }
-                }
-                if (doc.vsock) |v| {
-                    rules.append(.{ .path = parentDirOf(v.socket), .allow_write = true }) catch {};
-                }
-                _ = sec.applyLandlock(rules.items);
-            }
+            acpi.writeAcpiTables(gm, num_vcpus, max_vcpus, s.bus.totalSlots()) catch return false;
+            s.boot_target = pvh.loadPvhKernel(gm, kpath, s.cfg.initramfs, s.cfg.cmdline) catch return false;
 
             s.api_ctx.num_vcpus = num_vcpus;
             s.api_ctx.max_vcpus = max_vcpus;
@@ -1434,8 +1848,9 @@ fn runBareVmmMode(api_sock: []const u8, seccomp_enable: bool) !void {
             return true;
         }
 
-        fn spawnVcpus(s: *@This(), is_restore: bool) bool {
+        fn spawnVcpus(s: *@This(), is_restore: bool, start_paused: bool) bool {
             kvm.vcpuSignalsInit(s.api_ctx.num_vcpus, s.api_ctx.max_vcpus);
+            if (start_paused) kvm.setPaused(true);
             if (s.bus.vsock != null or s.bus.net != null) {
                 if (std.Thread.spawn(.{ .stack_size = 256 * 1024 }, vsockPollerLoop, .{PollerCtx{
                     .vm_fd = s.vm_fd,
@@ -1454,6 +1869,7 @@ fn runBareVmmMode(api_sock: []const u8, seccomp_enable: bool) !void {
                     .vm_fd = s.vm_fd,
                     .vcpu_id = @intCast(id),
                     .num_vcpus = s.api_ctx.max_vcpus,
+                    .nested_kvm = s.nested_kvm,
                     .boot_target = s.boot_target,
                     .is_restore = is_restore,
                     .prewarm_restore = false,
@@ -1472,28 +1888,31 @@ fn runBareVmmMode(api_sock: []const u8, seccomp_enable: bool) !void {
 
         fn vmBoot(ptr: *anyopaque) bool {
             const s: *@This() = @ptrCast(@alignCast(ptr));
-            return s.spawnVcpus(false);
+            return s.spawnVcpus(false, false);
         }
 
         fn vmReceiveMigration(ptr: *anyopaque, rurl: []const u8) bool {
             const s: *@This() = @ptrCast(@alignCast(ptr));
             const rec = migration.receiveMigrationDynamic(s.alloc, s.vm_fd, rurl) catch return false;
+            if (rec.config_json.len > 0) {
+                applyConfigJsonBytes(s.alloc, rec.config_json, &s.cfg);
+                s.api_ctx.config_json = rec.config_json;
+            }
+            s.nested_kvm = s.cfg.nested_kvm;
             s.api_ctx.guest_mem = .{ .base = rec.ram, .size = rec.ram_size };
             s.api_ctx.num_vcpus = rec.num_vcpus;
-            s.api_ctx.max_vcpus = rec.num_vcpus;
+            s.api_ctx.max_vcpus = @max(rec.num_vcpus, s.cfg.max_vcpus);
+            if (!s.populateDevicesFromCfg(rec.ram_size)) return false;
             s.bus.restoreFromSnapshot(s.vm_fd, s.api_ctx.guest_mem);
-            return s.spawnVcpus(true);
+            // Keep target paused until commit_migration_target calls PUT /api/v1/vm.resume (epoch fencing)
+            return s.spawnVcpus(true, true);
         }
 
-        fn vmRestore(ptr: *anyopaque, dir: []const u8, mem_mode: ?[]const u8, uffd_sock: ?[]const u8) bool {
+        fn vmRestore(ptr: *anyopaque, dir: []const u8, mem_mode: ?[]const u8, uffd_sock: ?[]const u8, do_resume: bool, do_prefault: bool) bool {
             const s: *@This() = @ptrCast(@alignCast(ptr));
-            var tmp_cfg = CliConfig{
-                .disks = std.ArrayList(virtio_blk.DiskSpec).init(s.alloc),
-                .fs_devs = std.ArrayList(virtio_fs.FsSpec).init(s.alloc),
-                .landlock_rules = std.ArrayList(sec.LandlockRule).init(s.alloc),
-            };
-            loadRestoreConfigJson(s.alloc, dir, &tmp_cfg);
-            const mem_size: u64 = tmp_cfg.memory_mib * 1024 * 1024;
+            loadRestoreConfigJson(s.alloc, dir, &s.cfg);
+            const mem_size: u64 = s.cfg.memory_mib * 1024 * 1024;
+            s.nested_kvm = s.cfg.nested_kvm;
             const is_ext_uffd = if (mem_mode) |m| (std.mem.eql(u8, m, "ExternalUffd") or std.mem.eql(u8, m, "external_uffd")) else false;
 
             const ram_ptr: [*]u8 = blk: {
@@ -1504,7 +1923,7 @@ fn runBareVmmMode(api_sock: []const u8, seccomp_enable: bool) !void {
                 }
                 var mp_buf: [256]u8 = undefined;
                 const mp = std.fmt.bufPrint(&mp_buf, "{s}/memory-ranges", .{dir}) catch return false;
-                break :blk snap.mmapMemoryCow(mp, mem_size) catch return false;
+                break :blk snap.mmapMemoryCowOpts(mp, mem_size, do_prefault) catch return false;
             };
             kvm.registerGuestMemory(s.vm_fd, ram_ptr, mem_size, false) catch return false;
             kvm.initVmX86(s.vm_fd) catch return false;
@@ -1514,15 +1933,8 @@ fn runBareVmmMode(api_sock: []const u8, seccomp_enable: bool) !void {
                 const sock = uffd_sock orelse return false;
                 uffd.performExternalHandover(sock, @intFromPtr(ram_ptr), mem_size) catch return false;
             }
-            for (tmp_cfg.disks.items) |d| {
-                const slot = s.bus.totalSlots();
-                const blk = virtio_blk.VirtioBlk.open(s.alloc, d, slot, kvm.VIRTIO_MMIO_BASE_IRQ + slot) catch return false;
-                s.bus.disks.append(blk) catch return false;
-            }
-            if (tmp_cfg.vsock) |v| {
-                const slot = s.bus.totalSlots();
-                s.bus.vsock = virtio_vsock.VirtioVsock.init(s.alloc, v, slot, kvm.VIRTIO_MMIO_BASE_IRQ + slot);
-            }
+            if (!s.populateDevicesFromCfg(mem_size)) return false;
+
             var sp_buf: [256]u8 = undefined;
             const sp_json = std.fmt.bufPrint(&sp_buf, "{s}/state.json", .{dir}) catch return false;
             const sp = if (std.fs.cwd().access(sp_json, .{})) |_| sp_json else |_| (std.fmt.bufPrint(&sp_buf, "{s}/state.bin", .{dir}) catch return false);
@@ -1531,8 +1943,8 @@ fn runBareVmmMode(api_sock: []const u8, seccomp_enable: bool) !void {
             s.bus.restoreFromSnapshot(s.vm_fd, gm);
             s.api_ctx.guest_mem = gm;
             s.api_ctx.num_vcpus = nv;
-            s.api_ctx.max_vcpus = @max(nv, tmp_cfg.max_vcpus);
-            return s.spawnVcpus(true);
+            s.api_ctx.max_vcpus = @max(nv, s.cfg.max_vcpus);
+            return s.spawnVcpus(true, !do_resume);
         }
     };
 
@@ -1541,11 +1953,18 @@ fn runBareVmmMode(api_sock: []const u8, seccomp_enable: bool) !void {
         .kvm_fd = kvm_fd,
         .vm_fd = vm_fd,
         .mmap_size = mmap_size,
+        .landlock_enable = landlock_enable,
         .serial_mu = &serial_mu,
         .ser = &ser,
         .fw_cfg_dev = &bare_fw_cfg,
         .mmio_mu = &mmio_mu,
         .bus = &bus,
+        .cfg = .{
+            .disks = std.ArrayList(virtio_blk.DiskSpec).init(alloc),
+            .rate_limit_groups = std.ArrayList(*virtio_blk.SharedRateLimitGroup).init(alloc),
+            .fs_devs = std.ArrayList(virtio_fs.FsSpec).init(alloc),
+            .landlock_rules = std.ArrayList(sec.LandlockRule).init(alloc),
+        },
         .vcpu_threads = std.ArrayList(std.Thread).init(alloc),
     };
     var api_ctx = api.ApiCtx{
@@ -1559,10 +1978,16 @@ fn runBareVmmMode(api_sock: []const u8, seccomp_enable: bool) !void {
         .config_json = "{}",
         .cb = .{
             .ctx_ptr = &st,
-            .save_mmio = BareState.noop,
-            .restore_mmio = BareState.noop,
-            .add_disk = BareState.denyDisk,
-            .resize_balloon = BareState.denyBalloon,
+            .save_mmio = BareState.saveMmio,
+            .restore_mmio = BareState.restoreMmio,
+            .add_disk = BareState.addDisk,
+            .resize_disk = BareState.resizeDisk,
+            .remove_device = BareState.removeDevice,
+            .resize_balloon_bytes = BareState.resizeBalloonBytes,
+            .resize_mem = BareState.resizeMem,
+            .get_memory_actual_size = BareState.getMemActual,
+            .get_counters_json = BareState.getCounters,
+            .get_config_json = BareState.getConfigJson,
             .vm_create = BareState.vmCreate,
             .vm_boot = BareState.vmBoot,
             .vm_restore = BareState.vmRestore,

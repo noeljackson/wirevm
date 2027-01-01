@@ -319,17 +319,28 @@ fn sevCmd(vm_fd: i32, sev_fd: i32, id: u32, data_ptr: u64) !void {
     if (cmd.err != 0) return error.SevFirmwareError;
 }
 
-/// Run the full AMD SEV-SNP measured launch sequence:
-///   KVM_SEV_INIT2 -> KVM_SEV_SNP_LAUNCH_START -> KVM_SEV_SNP_LAUNCH_UPDATE (IGVM pages + params) -> KVM_SEV_SNP_LAUNCH_FINISH (host_data).
-pub fn launchSevSnpVm(
+pub const IGVM_MEMORY_MAP_ENTRY_SIZE: usize = 24;
+pub const IGVM_MEMORY_MAP_TYPE_MEMORY: u16 = 0;
+
+fn writeIgvmMemMapEntry(dst: []u8, start_pfn: u64, num_pages: u64, entry_type: u16) void {
+    std.mem.writeInt(u64, dst[0..8], start_pfn, .little);
+    std.mem.writeInt(u64, dst[8..16], num_pages, .little);
+    std.mem.writeInt(u16, dst[16..18], entry_type, .little);
+    std.mem.writeInt(u16, dst[18..20], 0, .little); // flags
+    std.mem.writeInt(u32, dst[20..24], 0, .little); // reserved
+}
+
+/// Phase 1 of AMD SEV-SNP measured launch (BEFORE vCPU creation):
+///   KVM_SEV_INIT2 -> KVM_SEV_SNP_LAUNCH_START -> KVM_SEV_SNP_LAUNCH_UPDATE (IGVM params + pages).
+/// Caller MUST create all vCPUs, apply IGVM VP_CONTEXT, and call `finishSevSnpLaunch(vm_fd, sev_fd, host_data)`.
+pub fn beginSevSnpLaunch(
     vm_fd: i32,
     mem: kvm.GuestMem,
     igvm: *const IgvmParsed,
     num_vcpus: u32,
-    host_data: [32]u8,
-) !void {
+) !i32 {
     const sev_fd = try posix.open("/dev/sev", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
-    defer posix.close(sev_fd);
+    errdefer posix.close(sev_fd);
 
     var init2 = KvmSevInit{};
     try sevCmd(vm_fd, sev_fd, KVM_SEV_INIT2, @intFromPtr(&init2));
@@ -338,7 +349,7 @@ pub fn launchSevSnpVm(
     var start = KvmSevSnpLaunchStart{ .policy = 0x30000 };
     try sevCmd(vm_fd, sev_fd, KVM_SEV_SNP_LAUNCH_START, @intFromPtr(&start));
 
-    // Populate IGVM parameter areas (memory map + VP count) into guest RAM
+    // Populate IGVM parameter areas (24-byte IGVM_VHS_MEMORY_MAP_ENTRY + VP count) into guest RAM
     for (igvm.params.items) |p| {
         const gpa = p.gpa orelse continue;
         const dst = mem.slice(gpa, p.size) orelse continue;
@@ -347,10 +358,18 @@ pub fn launchSevSnpVm(
             if (voff + 4 <= dst.len) std.mem.writeInt(u32, dst[voff..][0..4], num_vcpus, .little);
         }
         if (p.mem_map_offset) |moff| {
-            if (moff + 16 <= dst.len) {
-                const low_end = @min(mem.size, kvm.PCI_MMIO_HOLE_START);
-                std.mem.writeInt(u64, dst[moff..][0..8], 0, .little);
-                std.mem.writeInt(u64, dst[moff + 8 ..][0..8], low_end / 4096, .little);
+            const low_end = @min(mem.size, kvm.PCI_MMIO_HOLE_START);
+            if (moff + IGVM_MEMORY_MAP_ENTRY_SIZE <= dst.len) {
+                writeIgvmMemMapEntry(dst[moff .. moff + IGVM_MEMORY_MAP_ENTRY_SIZE], 0, low_end / 4096, IGVM_MEMORY_MAP_TYPE_MEMORY);
+            }
+            if (mem.size > kvm.PCI_MMIO_HOLE_START and moff + 2 * IGVM_MEMORY_MAP_ENTRY_SIZE <= dst.len) {
+                const high_pages = (mem.size - kvm.PCI_MMIO_HOLE_START) / 4096;
+                writeIgvmMemMapEntry(
+                    dst[moff + IGVM_MEMORY_MAP_ENTRY_SIZE .. moff + 2 * IGVM_MEMORY_MAP_ENTRY_SIZE],
+                    kvm.PCI_MMIO_HOLE_END / 4096,
+                    high_pages,
+                    IGVM_MEMORY_MAP_TYPE_MEMORY,
+                );
             }
         }
         var upd = KvmSevSnpLaunchUpdate{
@@ -383,8 +402,54 @@ pub fn launchSevSnpVm(
         try sevCmd(vm_fd, sev_fd, KVM_SEV_SNP_LAUNCH_UPDATE, @intFromPtr(&upd));
     }
 
+    return sev_fd;
+}
+
+/// Apply IGVM VP_CONTEXT (VMSA reset RIP/CS/CR0/CR4/EFER) to BSP vCPU 0 before SNP_LAUNCH_FINISH.
+pub fn applyVpContextToVcpu(vcpu_fd: i32, igvm: *const IgvmParsed) void {
+    const foff = igvm.vmsa_file_offset orelse return;
+    // Standard AMD SEV-ES/SNP VMSA is 4096 bytes; RIP is at offset 0x178, CR0 at 0x158, EFER at 0x0d0.
+    if (@as(usize, foff) + 0x200 > igvm.raw.len) return;
+    const vmsa = igvm.raw[foff .. foff + 0x200];
+    var regs: kvm.KvmRegs = .{};
+    _ = kvm.ioctlRaw(vcpu_fd, kvm.KVM_GET_REGS, @intFromPtr(&regs));
+    regs.rip = std.mem.readInt(u64, vmsa[0x178..0x180], .little);
+    regs.rsp = std.mem.readInt(u64, vmsa[0x1d8..0x1e0], .little);
+    regs.rflags = std.mem.readInt(u64, vmsa[0x170..0x178], .little);
+    if (regs.rflags == 0) regs.rflags = 0x2;
+    _ = kvm.ioctlRaw(vcpu_fd, kvm.KVM_SET_REGS, @intFromPtr(&regs));
+
+    var sregs: kvm.KvmSregs = .{};
+    _ = kvm.ioctlRaw(vcpu_fd, kvm.KVM_GET_SREGS, @intFromPtr(&sregs));
+    const efer = std.mem.readInt(u64, vmsa[0x0d0..0x0d8], .little);
+    const cr4 = std.mem.readInt(u64, vmsa[0x148..0x150], .little);
+    const cr3 = std.mem.readInt(u64, vmsa[0x150..0x158], .little);
+    const cr0 = std.mem.readInt(u64, vmsa[0x158..0x160], .little);
+    if (cr0 != 0) sregs.cr0 = cr0;
+    if (cr3 != 0) sregs.cr3 = cr3;
+    if (cr4 != 0) sregs.cr4 = cr4;
+    if (efer != 0) sregs.efer = efer;
+    _ = kvm.ioctlRaw(vcpu_fd, kvm.KVM_SET_SREGS, @intFromPtr(&sregs));
+}
+
+/// Phase 2 of AMD SEV-SNP measured launch (AFTER all vCPUs are created and VMSA state is set):
+///   KVM_SEV_SNP_LAUNCH_FINISH (locks measurement + host_data across all vCPU VMSAs).
+pub fn finishSevSnpLaunch(vm_fd: i32, sev_fd: i32, host_data: [32]u8) !void {
+    defer posix.close(sev_fd);
     var fin = KvmSevSnpLaunchFinish{ .host_data = host_data };
     try sevCmd(vm_fd, sev_fd, KVM_SEV_SNP_LAUNCH_FINISH, @intFromPtr(&fin));
+}
+
+/// Convenience wrapper for single-shot launch (non-vCPU tests).
+pub fn launchSevSnpVm(
+    vm_fd: i32,
+    mem: kvm.GuestMem,
+    igvm: *const IgvmParsed,
+    num_vcpus: u32,
+    host_data: [32]u8,
+) !void {
+    const sev_fd = try beginSevSnpLaunch(vm_fd, mem, igvm, num_vcpus);
+    try finishSevSnpLaunch(vm_fd, sev_fd, host_data);
 }
 
 test "KVM SEV-SNP ABI struct sizes match Linux x86_64 UAPI" {

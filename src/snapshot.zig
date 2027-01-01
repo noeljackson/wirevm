@@ -4,7 +4,7 @@ const posix = std.posix;
 const kvm = @import("kvm.zig");
 const uffd_mod = @import("uffd.zig");
 
-const ZHV4_MAGIC: [4]u8 = .{ 'Z', 'H', 'V', '4' };
+const ZHV5_MAGIC: [4]u8 = .{ 'Z', 'H', 'V', '5' };
 
 const SAVED_MSRS = [_]u32{
     0x10,       0x174,      0x175,      0x176,
@@ -39,8 +39,19 @@ pub const SlotSnap = extern struct {
     vqs: [3]VqSnap = .{ .{}, .{}, .{} },
 };
 
+pub const BalloonSnap = extern struct {
+    num_pages: u32 = 0,
+    actual: u32 = 0,
+};
+
+pub const VmemSnap = extern struct {
+    requested_size: u64 = 0,
+    plugged_size: u64 = 0,
+    plugged_bits: [256]u8 = .{0} ** 256,
+};
+
 pub const VmStateHeader = extern struct {
-    magic: [4]u8 = ZHV4_MAGIC,
+    magic: [4]u8 = ZHV5_MAGIC,
     num_vcpus: u32 = 1,
     irqchip_pic0: [520]u8 = .{0} ** 520,
     irqchip_pic1: [520]u8 = .{0} ** 520,
@@ -48,6 +59,8 @@ pub const VmStateHeader = extern struct {
     pit2: [112]u8 = .{0} ** 112,
     clock: kvm.KvmClockData = .{},
     slots: [MAX_SNAP_SLOTS]SlotSnap = .{SlotSnap{}} ** MAX_SNAP_SLOTS,
+    balloon: BalloonSnap = .{},
+    vmem: VmemSnap = .{},
 };
 
 pub const VcpuSnapshot = extern struct {
@@ -79,6 +92,8 @@ pub const LoadedSnapshot = struct {
 
 pub var g_loaded: LoadedSnapshot = .{};
 pub var g_snap_slots: [MAX_SNAP_SLOTS]SlotSnap = .{SlotSnap{}} ** MAX_SNAP_SLOTS;
+pub var g_snap_balloon: BalloonSnap = .{};
+pub var g_snap_vmem: VmemSnap = .{};
 var g_last_snap_path: [256]u8 = .{0} ** 256;
 var g_last_snap_len: usize = 0;
 
@@ -91,10 +106,17 @@ var g_cached_mem_fd: i32 = -1;
 
 pub fn clearSnapSlots() void {
     g_snap_slots = .{SlotSnap{}} ** MAX_SNAP_SLOTS;
+    g_snap_balloon = .{};
+    g_snap_vmem = .{};
 }
 
 pub fn serializeStateToBuffer(out: *std.ArrayList(u8), vm_fd: i32, num_vcpus: u32) !void {
-    var hdr = VmStateHeader{ .num_vcpus = num_vcpus, .slots = g_snap_slots };
+    var hdr = VmStateHeader{
+        .num_vcpus = num_vcpus,
+        .slots = g_snap_slots,
+        .balloon = g_snap_balloon,
+        .vmem = g_snap_vmem,
+    };
     std.mem.writeInt(u32, hdr.irqchip_pic0[0..4], 0, .little);
     _ = kvm.ioctlRaw(vm_fd, kvm.KVM_GET_IRQCHIP, @intFromPtr(&hdr.irqchip_pic0));
     std.mem.writeInt(u32, hdr.irqchip_pic1[0..4], 1, .little);
@@ -137,13 +159,15 @@ pub fn loadStateFromSlice(bytes: []const u8) !u32 {
     @setRuntimeSafety(true);
     if (bytes.len < @sizeOf(VmStateHeader)) return error.InvalidSnapshot;
     const hdr = std.mem.bytesToValue(VmStateHeader, bytes[0..@sizeOf(VmStateHeader)]);
-    if (!std.mem.eql(u8, &hdr.magic, &ZHV4_MAGIC)) return error.InvalidSnapshot;
+    if (!std.mem.eql(u8, &hdr.magic, &ZHV5_MAGIC)) return error.InvalidSnapshot;
     const n = hdr.num_vcpus;
     if (n == 0 or n > kvm.MAX_VCPUS) return error.InvalidSnapshot;
     const expected = @sizeOf(VmStateHeader) + @as(usize, n) * @sizeOf(VcpuSnapshot);
     if (bytes.len < expected) return error.InvalidSnapshot;
     g_loaded.hdr = hdr;
     g_snap_slots = hdr.slots;
+    g_snap_balloon = hdr.balloon;
+    g_snap_vmem = hdr.vmem;
     for (0..n) |i| {
         const off = @sizeOf(VmStateHeader) + i * @sizeOf(VcpuSnapshot);
         g_loaded.vcpus[i] = std.mem.bytesToValue(VcpuSnapshot, bytes[off .. off + @sizeOf(VcpuSnapshot)]);
@@ -153,7 +177,12 @@ pub fn loadStateFromSlice(bytes: []const u8) !u32 {
 }
 
 pub fn saveStateFile(vm_fd: i32, num_vcpus: u32, path: []const u8) !void {
-    var hdr = VmStateHeader{ .num_vcpus = num_vcpus, .slots = g_snap_slots };
+    var hdr = VmStateHeader{
+        .num_vcpus = num_vcpus,
+        .slots = g_snap_slots,
+        .balloon = g_snap_balloon,
+        .vmem = g_snap_vmem,
+    };
     std.mem.writeInt(u32, hdr.irqchip_pic0[0..4], 0, .little);
     _ = kvm.ioctlRaw(vm_fd, kvm.KVM_GET_IRQCHIP, @intFromPtr(&hdr.irqchip_pic0));
     std.mem.writeInt(u32, hdr.irqchip_pic1[0..4], 1, .little);
@@ -224,7 +253,7 @@ pub fn loadStateFile(path: []const u8) !u32 {
     defer _ = linux.munmap(base, fsize);
 
     const hdr_ptr: *const VmStateHeader = @ptrCast(@alignCast(base));
-    if (!std.mem.eql(u8, &hdr_ptr.magic, &ZHV4_MAGIC)) return error.InvalidSnapshot;
+    if (!std.mem.eql(u8, &hdr_ptr.magic, &ZHV5_MAGIC)) return error.InvalidSnapshot;
     const n = hdr_ptr.num_vcpus;
     if (n == 0 or n > kvm.MAX_VCPUS) return error.InvalidSnapshot;
     const expected = @sizeOf(VmStateHeader) + @as(usize, n) * @sizeOf(VcpuSnapshot);
@@ -232,6 +261,8 @@ pub fn loadStateFile(path: []const u8) !u32 {
 
     g_loaded.hdr = hdr_ptr.*;
     g_snap_slots = hdr_ptr.slots;
+    g_snap_balloon = hdr_ptr.balloon;
+    g_snap_vmem = hdr_ptr.vmem;
     for (0..n) |i| {
         const off = @sizeOf(VmStateHeader) + i * @sizeOf(VcpuSnapshot);
         const vp: *const VcpuSnapshot = @ptrCast(@alignCast(base + off));
@@ -295,7 +326,26 @@ var g_inc_bmap: [32768]u8 = .{0} ** 32768; // Covers up to 1 GiB RAM without hea
 
 const FICLONE: u32 = 0x40049409;
 
-// Sparse + incremental KVM_GET_DIRTY_LOG + O(1) FICLONE reflink memory writer
+fn drainDirtySlotToFile(vm_fd: i32, slot: u32, f: i32, ram: [*]const u8, base_off: usize, slot_pages: usize, bmap: []u8) bool {
+    @memset(bmap[0 .. (slot_pages + 7) / 8], 0);
+    var dlog = kvm.KvmDirtyLog{ .slot = slot, .dirty_bitmap = bmap.ptr };
+    if (kvm.ioctlRaw(vm_fd, kvm.KVM_GET_DIRTY_LOG, @intFromPtr(&dlog)) != 0) return false;
+    var p: usize = 0;
+    while (p < slot_pages) {
+        if ((bmap[p >> 3] & (@as(u8, 1) << @intCast(p & 7))) != 0) {
+            const start = p;
+            while (p < slot_pages and (bmap[p >> 3] & (@as(u8, 1) << @intCast(p & 7))) != 0) : (p += 1) {}
+            const off = base_off + start * 4096;
+            const len = (p - start) * 4096;
+            _ = posix.pwrite(f, ram[off .. off + len], off) catch {};
+        } else {
+            p += 1;
+        }
+    }
+    return true;
+}
+
+// Sparse + incremental KVM_GET_DIRTY_LOG (slots 0 & 1) + O(1) FICLONE reflink memory writer
 pub fn writeMemorySparse(alloc: std.mem.Allocator, vm_fd: i32, memfd: i32, ram: [*]const u8, ram_size: u64, path: []const u8) !void {
     const is_incremental = g_last_snap_len == path.len and std.mem.eql(u8, g_last_snap_path[0..g_last_snap_len], path);
     if (!is_incremental and memfd >= 0) {
@@ -306,32 +356,19 @@ pub fn writeMemorySparse(alloc: std.mem.Allocator, vm_fd: i32, memfd: i32, ram: 
             if (kvm.ioctlRaw(dfd, FICLONE, @intCast(memfd)) == 0) return;
         }
     }
+    const num_pages: usize = @intCast(ram_size / 4096);
+    const low_pages: usize = @intCast(@min(@as(u64, num_pages), kvm.PCI_MMIO_HOLE_START / 4096));
     if (is_incremental) {
         var pbuf: [256]u8 = undefined;
         const fd_opt = openZ(try toPathZ(&pbuf, path), .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0) catch null;
         if (fd_opt) |f| {
             defer posix.close(f);
-            const num_pages: usize = @intCast(ram_size / 4096);
             const bmap_len = (num_pages + 7) / 8;
             const bmap = if (bmap_len <= g_inc_bmap.len) g_inc_bmap[0..bmap_len] else try alloc.alloc(u8, bmap_len);
             defer if (bmap_len > g_inc_bmap.len) alloc.free(bmap);
-            @memset(bmap, 0);
-            var dlog = kvm.KvmDirtyLog{ .slot = 0, .dirty_bitmap = bmap.ptr };
-            if (kvm.ioctlRaw(vm_fd, kvm.KVM_GET_DIRTY_LOG, @intFromPtr(&dlog)) == 0) {
-                var p: usize = 0;
-                while (p < num_pages) {
-                    if ((bmap[p >> 3] & (@as(u8, 1) << @intCast(p & 7))) != 0) {
-                        const start = p;
-                        while (p < num_pages and (bmap[p >> 3] & (@as(u8, 1) << @intCast(p & 7))) != 0) : (p += 1) {}
-                        const off = start * 4096;
-                        const len = (p - start) * 4096;
-                        _ = posix.pwrite(f, ram[off .. off + len], off) catch {};
-                    } else {
-                        p += 1;
-                    }
-                }
-                return;
-            }
+            const ok0 = drainDirtySlotToFile(vm_fd, 0, f, ram, 0, low_pages, bmap);
+            const ok1 = if (num_pages > low_pages) drainDirtySlotToFile(vm_fd, 1, f, ram, low_pages * 4096, num_pages - low_pages, bmap) else true;
+            if (ok0 and ok1) return;
         }
     }
 
@@ -340,7 +377,6 @@ pub fn writeMemorySparse(alloc: std.mem.Allocator, vm_fd: i32, memfd: i32, ram: 
     try posix.ftruncate(fd, ram_size);
 
     // Use mincore to skip untouched zero pages in O(1), then scan resident pages
-    const num_pages: usize = @intCast(ram_size / 4096);
     const vec = try alloc.alloc(u8, num_pages);
     defer alloc.free(vec);
     const has_mincore = linux.E.init(linux.syscall3(.mincore, @intFromPtr(ram), @intCast(ram_size), @intFromPtr(vec.ptr))) == .SUCCESS;
@@ -363,11 +399,15 @@ pub fn writeMemorySparse(alloc: std.mem.Allocator, vm_fd: i32, memfd: i32, ram: 
         }
     }
 
-    // Drain initial dirty log so subsequent snapshots are strictly incremental
+    // Drain initial dirty log on both slots so subsequent snapshots are strictly incremental
     const bmap = try alloc.alloc(u8, (num_pages + 7) / 8);
     defer alloc.free(bmap);
-    var dlog = kvm.KvmDirtyLog{ .slot = 0, .dirty_bitmap = bmap.ptr };
-    _ = kvm.ioctlRaw(vm_fd, kvm.KVM_GET_DIRTY_LOG, @intFromPtr(&dlog));
+    var dlog0 = kvm.KvmDirtyLog{ .slot = 0, .dirty_bitmap = bmap.ptr };
+    _ = kvm.ioctlRaw(vm_fd, kvm.KVM_GET_DIRTY_LOG, @intFromPtr(&dlog0));
+    if (num_pages > low_pages) {
+        var dlog1 = kvm.KvmDirtyLog{ .slot = 1, .dirty_bitmap = bmap.ptr };
+        _ = kvm.ioctlRaw(vm_fd, kvm.KVM_GET_DIRTY_LOG, @intFromPtr(&dlog1));
+    }
 
     if (path.len <= g_last_snap_path.len) {
         @memcpy(g_last_snap_path[0..path.len], path);
@@ -375,7 +415,19 @@ pub fn writeMemorySparse(alloc: std.mem.Allocator, vm_fd: i32, memfd: i32, ram: 
     }
 }
 
+pub fn prefaultHotWorkingSet(ram: [*]u8, ram_size: u64) void {
+    // Prefault low kernel text, page tables, and hot working set (up to 16 MiB) asynchronously
+    const window: usize = @intCast(@min(ram_size, 16 * 1024 * 1024));
+    if (window > 0) {
+        _ = linux.madvise(ram, window, linux.MADV.WILLNEED);
+    }
+}
+
 pub fn mmapMemoryCow(path: []const u8, ram_size: u64) ![*]u8 {
+    return mmapMemoryCowOpts(path, ram_size, false);
+}
+
+pub fn mmapMemoryCowOpts(path: []const u8, ram_size: u64, prefault: bool) ![*]u8 {
     var pbuf: [256]u8 = undefined;
     const fd = try openZ(try toPathZ(&pbuf, path), .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     defer posix.close(fd);
@@ -383,6 +435,7 @@ pub fn mmapMemoryCow(path: []const u8, ram_size: u64) ![*]u8 {
     if (linux.E.init(m) != .SUCCESS) return error.MmapFailed;
     const ptr: [*]u8 = @ptrFromInt(m);
     _ = linux.madvise(ptr, @intCast(ram_size), linux.MADV.DONTDUMP);
+    if (prefault) prefaultHotWorkingSet(ptr, ram_size);
     return ptr;
 }
 
@@ -415,7 +468,7 @@ pub fn prewarmRestoreNow(vm_fd: i32, num_vcpus: u32, ram: [*]u8, ram_size: u64, 
         base = @ptrFromInt(sm);
 
         const hdr_check: *const VmStateHeader = @ptrCast(@alignCast(base));
-        if (!std.mem.eql(u8, &hdr_check.magic, &ZHV4_MAGIC) or hdr_check.num_vcpus == 0 or hdr_check.num_vcpus > kvm.MAX_VCPUS or
+        if (!std.mem.eql(u8, &hdr_check.magic, &ZHV5_MAGIC) or hdr_check.num_vcpus == 0 or hdr_check.num_vcpus > kvm.MAX_VCPUS or
             fsize < @sizeOf(VmStateHeader) + @as(usize, hdr_check.num_vcpus) * @sizeOf(VcpuSnapshot))
         {
             _ = linux.munmap(base, fsize);
@@ -437,14 +490,43 @@ pub fn prewarmRestoreNow(vm_fd: i32, num_vcpus: u32, ram: [*]u8, ram_size: u64, 
     if (linux.E.init(mm) != .SUCCESS) return error.MmapFailed;
 
     g_snap_slots = hdr_ptr.slots;
+    g_snap_balloon = hdr_ptr.balloon;
+    g_snap_vmem = hdr_ptr.vmem;
     applyVmStateFrom(vm_fd, hdr_ptr);
     _ = kvm.g_stat_restores.fetchAdd(1, .monotonic);
     const n = @min(num_vcpus, hdr_ptr.num_vcpus);
-    for (0..n) |i| {
-        const vfd = kvm.g_vcpu_fds[i].load(.acquire);
+    if (n <= 1) {
+        const vfd = kvm.g_vcpu_fds[0].load(.acquire);
         if (vfd >= 0) {
-            const vp: *const VcpuSnapshot = @ptrCast(@alignCast(base + @sizeOf(VmStateHeader) + i * @sizeOf(VcpuSnapshot)));
+            const vp: *const VcpuSnapshot = @ptrCast(@alignCast(base + @sizeOf(VmStateHeader)));
             applyVcpuStateFrom(vfd, vp);
+        }
+    } else {
+        // Parallel vCPU register/MSR/LAPIC restore across worker threads
+        const VcpuRestoreArg = struct { vfd: i32, vp: *const VcpuSnapshot };
+        const workerFn = struct {
+            fn run(arg: VcpuRestoreArg) void {
+                applyVcpuStateFrom(arg.vfd, arg.vp);
+            }
+        }.run;
+        var threads: [kvm.MAX_VCPUS]?std.Thread = .{null} ** kvm.MAX_VCPUS;
+        for (1..n) |i| {
+            const vfd = kvm.g_vcpu_fds[i].load(.acquire);
+            if (vfd >= 0) {
+                const vp: *const VcpuSnapshot = @ptrCast(@alignCast(base + @sizeOf(VmStateHeader) + i * @sizeOf(VcpuSnapshot)));
+                threads[i] = std.Thread.spawn(.{}, workerFn, .{VcpuRestoreArg{ .vfd = vfd, .vp = vp }}) catch blk: {
+                    applyVcpuStateFrom(vfd, vp);
+                    break :blk null;
+                };
+            }
+        }
+        const vfd0 = kvm.g_vcpu_fds[0].load(.acquire);
+        if (vfd0 >= 0) {
+            const vp0: *const VcpuSnapshot = @ptrCast(@alignCast(base + @sizeOf(VmStateHeader)));
+            applyVcpuStateFrom(vfd0, vp0);
+        }
+        for (1..n) |i| {
+            if (threads[i]) |t| t.join();
         }
     }
 }
