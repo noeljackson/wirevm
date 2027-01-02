@@ -1,4 +1,4 @@
-//! QEMU fw_cfg PIO/DMA device (0x510..0x518) with etc/e820, etc/acpi/*, and kernel/initrd/cmdline.
+//! Firmware configuration (fw_cfg) PIO/DMA device (0x510..0x518) with etc/e820, etc/acpi/*, and kernel/initrd/cmdline.
 #![allow(dead_code)]
 
 use crate::kvm::{self, GuestMem};

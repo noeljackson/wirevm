@@ -1,4 +1,4 @@
-//! Non-blocking multiplexed keep-alive Unix HTTP/1.1 control API matching Cloud Hypervisor / Codewire ch_api.rs.
+//! Non-blocking multiplexed keep-alive Unix HTTP/1.1 control API and WRF1 fast-restore framing.
 #![allow(dead_code)]
 
 use crate::json;
@@ -93,7 +93,7 @@ fn dispatch_request(cfd: RawFd, req: &[u8], ctx: &ApiCtx) -> bool {
     let body = req_str.split_once("\r\n\r\n").map_or("", |(_, b)| b);
 
     if req_str.starts_with("GET /api/v1/vmm.ping ") {
-        let out = format!("{{\"version\":\"wirevm-rs 0.4.0\",\"pid\":{}}}", sys::getpid());
+        let out = format!("{{\"version\":\"wirevm 0.5.0\",\"pid\":{}}}", sys::getpid());
         send_http(cfd, "200 OK", &out, keep_alive);
     } else if req_str.starts_with("GET /api/v1/vm.info ") {
         let st = if kvm::G_PAUSED.load(Ordering::Acquire) != 0 { "Paused" } else { "Running" };

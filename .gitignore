@@ -1,5 +1,4 @@
-.zig-cache/
-zig-out/
+target/
 .test-artifacts/
 *.raw
 *.img
@@ -7,4 +6,3 @@ zig-out/
 *.log
 *.elf
 *.o
-rust/target/

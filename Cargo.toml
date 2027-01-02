@@ -1,9 +1,9 @@
 [package]
-name = "wirevm-rs"
-version = "0.4.0"
+name = "wirevm"
+version = "0.5.0"
 edition = "2024"
 license = "MIT"
-description = "Zero-dependency pure-Rust KVM microVM hypervisor (wirevm port)"
+description = "Zero-dependency pure-Rust KVM microVM hypervisor"
 
 [dependencies]
 

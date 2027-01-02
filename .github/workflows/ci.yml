@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, rust-port]
+    branches: [main]
   pull_request:
 
 permissions:
@@ -14,54 +14,24 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install Zig 0.14.0
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
-        with:
-          version: 0.14.0
-
-      - name: Unit and ABI tests
-        run: zig build test
-
-      - name: ReleaseSafe boundary fuzz smoke (50k iters/target)
-        run: zig build fuzz-smoke
-
-      - name: Build static ReleaseSafe binaries (x86_64 + aarch64)
-        run: |
-          zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux
-          cp zig-out/bin/wirevm wirevm-x86_64-linux
-          zig build -Doptimize=ReleaseSafe -Dtarget=aarch64-linux
-          cp zig-out/bin/wirevm wirevm-aarch64-linux
-          zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux
-          file wirevm-x86_64-linux wirevm-aarch64-linux
-          file wirevm-x86_64-linux | grep -q "statically linked"
-          file wirevm-aarch64-linux | grep -q "statically linked"
-          ls -lh wirevm-x86_64-linux wirevm-aarch64-linux
-          sha256sum wirevm-x86_64-linux wirevm-aarch64-linux
-
-  rust-test-build-fuzz:
-    runs-on: ubuntu-24.04
-    defaults:
-      run:
-        working-directory: rust
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
       - name: Install Rust musl targets
         run: |
           rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 
       - name: Unit and ABI tests
-        run: cargo test
+        run: cargo test --locked
 
       - name: Boundary fuzz smoke (6 targets x 50k iters)
-        run: cargo run --release --bin wirevm-rs-fuzz -- --iters 50000
+        run: cargo run --locked --release --bin wirevm-fuzz -- --iters 50000
 
       - name: Build static musl binaries (x86_64 + aarch64)
         run: |
-          cargo build --release --target x86_64-unknown-linux-musl --bin wirevm-rs
-          cargo build --release --target aarch64-unknown-linux-musl --bin wirevm-rs
-          file target/x86_64-unknown-linux-musl/release/wirevm-rs target/aarch64-unknown-linux-musl/release/wirevm-rs
-          file target/x86_64-unknown-linux-musl/release/wirevm-rs | grep -q "static"
-          file target/aarch64-unknown-linux-musl/release/wirevm-rs | grep -q "statically linked"
-          ls -lh target/x86_64-unknown-linux-musl/release/wirevm-rs target/aarch64-unknown-linux-musl/release/wirevm-rs
-          sha256sum target/x86_64-unknown-linux-musl/release/wirevm-rs target/aarch64-unknown-linux-musl/release/wirevm-rs
+          cargo build --locked --release --target x86_64-unknown-linux-musl --bin wirevm
+          cargo build --locked --release --target aarch64-unknown-linux-musl --bin wirevm
+          cp target/x86_64-unknown-linux-musl/release/wirevm wirevm-x86_64-linux
+          cp target/aarch64-unknown-linux-musl/release/wirevm wirevm-aarch64-linux
+          file wirevm-x86_64-linux wirevm-aarch64-linux
+          file wirevm-x86_64-linux | grep -q "static"
+          file wirevm-aarch64-linux | grep -q "statically linked"
+          ls -lh wirevm-x86_64-linux wirevm-aarch64-linux
+          sha256sum wirevm-x86_64-linux wirevm-aarch64-linux

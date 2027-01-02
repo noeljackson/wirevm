@@ -8,9 +8,9 @@ on:
       iters:
         description: "Iterations per fuzz target"
         required: false
-        default: "500000"
+        default: "1000000"
       seed:
-        description: "Optional PRNG seed (decimal)"
+        description: "Optional PRNG seed (decimal or 0x hex)"
         required: false
         default: ""
 
@@ -24,18 +24,12 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install Zig 0.14.0
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
-        with:
-          version: 0.14.0
-
-      - name: Run ReleaseSafe fuzz campaign
+      - name: Run boundary fuzz campaign
         run: |
-          ITERS="${{ github.event.inputs.iters || '500000' }}"
+          ITERS="${{ github.event.inputs.iters || '1000000' }}"
           SEED="${{ github.event.inputs.seed }}"
           if [ -z "$SEED" ]; then
             SEED="$(date +%s)"
           fi
           echo "Running wirevm-fuzz with iters=$ITERS seed=$SEED"
-          zig build-exe -OReleaseSafe src/fuzz.zig -femit-bin=wirevm-fuzz
-          ./wirevm-fuzz --iters "$ITERS" --seed "$SEED"
+          cargo run --locked --release --bin wirevm-fuzz -- --iters "$ITERS" --seed "$SEED"

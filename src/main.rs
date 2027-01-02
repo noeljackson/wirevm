@@ -1,5 +1,5 @@
-//! wirevm-rs: Zero-dependency pure-Rust KVM microVM VMM (Metal V2 full parity).
-use wirevm_rs::{
+//! wirevm: Zero-dependency pure-Rust KVM microVM VMM.
+use wirevm::{
     acpi, api, fw_cfg, json, kvm, migration, pvh, security, serial, sev_snp, snapshot, sys, uffd,
     virtio, virtio_blk, virtio_fs, virtio_vsock,
 };
@@ -1630,14 +1630,14 @@ fn main() -> io::Result<()> {
         let flag = args[i].as_str();
         match flag {
             "--version" | "-V" => {
-                println!("wirevm-rs 0.4.0");
+                println!("wirevm 0.5.0");
                 return Ok(());
             }
             "--help" | "-h" => {
                 println!(
-                    "wirevm-rs 0.4.0 - Zero-dependency pure-Rust KVM microVM VMM\n\
+                    "wirevm 0.5.0 - Zero-dependency pure-Rust KVM microVM VMM\n\
                      Options: --kernel --initramfs --cmdline --cpus boot=B,max=M[,nested=on] \
-                     --memory size=NM[,shared=on|off,hotplug_method=virtio-mem,hotplug_size=NM] \
+                     --memory size=NM[,shared=on|off,hotplug_method=virtio-mem,hotplug_size=NM] --prewarm-memory NM \
                      --disk --fs --rate-limit-group --balloon --vsock --rng --serial --console --api-socket \
                      --restore source_url=file://DIR,prefault=on|off,memory_restore_mode=copyonwrite|ExternalUffd,uffd_socket=PATH,resume=true|false,ready_fd=FD \
                      --platform sev_snp=on --igvm --host-data --fw-cfg-config --seccomp true --landlock --landlock-rules"
@@ -1847,7 +1847,7 @@ fn main() -> io::Result<()> {
 
     if cfg.sev_snp {
         if cfg.balloon_enable || cfg.hotplug_mem_mib > 0 || cfg.shared_memory || cfg.restore_dir.is_some() {
-            eprintln!("wirevm-rs: sev_snp requires 1.0x private memory");
+            eprintln!("wirevm: sev_snp requires 1.0x private memory");
             std::process::exit(2);
         }
         cfg.hotplug_slots = 0;
@@ -1857,7 +1857,7 @@ fn main() -> io::Result<()> {
         if let Some(ap) = cfg.api_socket.clone() {
             return run_bare_vmm_mode(&ap, cfg);
         }
-        eprintln!("wirevm-rs: specify --kernel, --restore, or --api-socket (use --help for usage)");
+        eprintln!("wirevm: specify --kernel, --restore, or --api-socket (use --help for usage)");
         std::process::exit(2);
     }
 

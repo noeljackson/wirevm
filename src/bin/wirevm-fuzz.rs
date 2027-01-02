@@ -1,7 +1,7 @@
-//! Zero-dependency pure-Rust boundary fuzzing harness for wirevm-rs.
+//! Zero-dependency pure-Rust boundary fuzzing harness for wirevm.
 //! Exercises untrusted guest/host parser boundaries (IGVM, fw_cfg, VirtQueue, VirtioMem, JSON, ZHV5).
 use std::time::Instant;
-use wirevm_rs::{fw_cfg, json, kvm::GuestMem, sev_snp, snapshot, virtio};
+use wirevm::{fw_cfg, json, kvm::GuestMem, sev_snp, snapshot, virtio};
 
 struct XorShift64(u64);
 
@@ -174,7 +174,7 @@ fn main() {
     fuzz_zhv5_snapshot(&mut rng, iters);
     let ms = t0.elapsed().as_millis();
     println!(
-        "wirevm-rs fuzz OK: 6 targets x {} iters (seed=0x{:016x}) in {}ms",
+        "wirevm fuzz OK: 6 targets x {} iters (seed=0x{:016x}) in {}ms",
         iters, seed, ms
     );
 }
