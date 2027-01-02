@@ -14,22 +14,21 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install Zig 0.14.0
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
-        with:
-          version: 0.14.0
+      - name: Install Rust musl targets
+        run: |
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 
       - name: Verify tests and fuzz smoke
         run: |
-          zig build test
-          zig build fuzz-smoke
+          cargo test --locked
+          cargo run --locked --release --bin wirevm-fuzz -- --iters 50000
 
-      - name: Build release binaries
+      - name: Build static release binaries
         run: |
-          zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux
-          cp zig-out/bin/wirevm wirevm-x86_64-linux
-          zig build -Doptimize=ReleaseSafe -Dtarget=aarch64-linux
-          cp zig-out/bin/wirevm wirevm-aarch64-linux
+          cargo build --locked --release --target x86_64-unknown-linux-musl --bin wirevm
+          cargo build --locked --release --target aarch64-unknown-linux-musl --bin wirevm
+          cp target/x86_64-unknown-linux-musl/release/wirevm wirevm-x86_64-linux
+          cp target/aarch64-unknown-linux-musl/release/wirevm wirevm-aarch64-linux
           sha256sum wirevm-x86_64-linux wirevm-aarch64-linux > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
