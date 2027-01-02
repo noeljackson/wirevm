@@ -146,35 +146,77 @@ const fn build_allowlist<const N: usize, const M: usize>(syscalls: [usize; N]) -
 }
 
 #[cfg(target_arch = "x86_64")]
-const MAIN_SYSCALLS: [usize; 69] = [
-    nr::READ, nr::WRITE, nr::OPEN, nr::OPENAT, nr::CLOSE, nr::FSTAT, nr::POLL, nr::LSEEK,
+const MAIN_SYSCALLS: [usize; 79] = [
+    nr::READ, nr::WRITE, nr::OPEN, nr::OPENAT, nr::CLOSE, nr::STAT, nr::FSTAT, nr::LSTAT, nr::POLL, nr::LSEEK,
     nr::MMAP, nr::MPROTECT, nr::MUNMAP, nr::BRK, nr::RT_SIGACTION, nr::RT_SIGPROCMASK, nr::RT_SIGRETURN,
     nr::IOCTL, nr::PREAD64, nr::PWRITE64, nr::READV, nr::WRITEV, nr::MADVISE, nr::MINCORE,
     nr::SOCKET, nr::CONNECT, nr::ACCEPT4, nr::SENDTO, nr::RECVFROM, nr::SENDMSG, nr::RECVMSG,
-    nr::SHUTDOWN, nr::BIND, nr::LISTEN, nr::SETSOCKOPT, nr::CLONE, nr::CLONE3, nr::EXIT,
+    nr::SHUTDOWN, nr::BIND, nr::LISTEN, nr::GETSOCKNAME, nr::SETSOCKOPT, nr::GETSOCKOPT, nr::CLONE, nr::CLONE3, nr::EXIT,
     nr::EXIT_GROUP, nr::FCNTL, nr::FDATASYNC, nr::FTRUNCATE, nr::UNLINK, nr::UNLINKAT, nr::GETPID,
     nr::GETTID, nr::TGKILL, nr::FUTEX, nr::SCHED_YIELD, nr::CLOCK_GETTIME, nr::CLOCK_NANOSLEEP,
     nr::NANOSLEEP, nr::EVENTFD2, nr::PREADV, nr::PWRITEV, nr::SET_ROBUST_LIST, nr::RSEQ, nr::PRCTL,
     nr::SIGALTSTACK, nr::RESTART_SYSCALL, nr::IO_URING_SETUP, nr::IO_URING_ENTER, nr::IO_URING_REGISTER,
     nr::STATX, nr::NEWFSTATAT, nr::GETRANDOM, nr::ARCH_PRCTL, nr::FSTATFS, nr::STATFS, nr::MREMAP,
-    nr::FALLOCATE,
+    nr::FALLOCATE, nr::GETDENTS64, nr::MEMFD_CREATE, nr::SECCOMP,
+    nr::LANDLOCK_CREATE_RULESET, nr::LANDLOCK_ADD_RULE, nr::LANDLOCK_RESTRICT_SELF,
 ];
 
 #[cfg(target_arch = "aarch64")]
-const MAIN_SYSCALLS: [usize; 65] = [
+const MAIN_SYSCALLS: [usize; 73] = [
     nr::READ, nr::WRITE, nr::OPENAT, nr::CLOSE, nr::PPOLL, nr::LSEEK, nr::MMAP, nr::MPROTECT,
     nr::MUNMAP, nr::BRK, nr::RT_SIGACTION, nr::RT_SIGPROCMASK, nr::RT_SIGRETURN, nr::IOCTL,
     nr::PREAD64, nr::PWRITE64, nr::READV, nr::WRITEV, nr::MADVISE, nr::MINCORE, nr::SOCKET,
     nr::CONNECT, nr::ACCEPT4, nr::SENDTO, nr::RECVFROM, nr::SENDMSG, nr::RECVMSG, nr::SHUTDOWN,
-    nr::BIND, nr::LISTEN, nr::SETSOCKOPT, nr::CLONE, nr::CLONE3, nr::EXIT, nr::EXIT_GROUP,
+    nr::BIND, nr::LISTEN, nr::GETSOCKNAME, nr::SETSOCKOPT, nr::GETSOCKOPT, nr::CLONE, nr::CLONE3, nr::EXIT, nr::EXIT_GROUP,
     nr::FCNTL, nr::FDATASYNC, nr::FTRUNCATE, nr::UNLINKAT, nr::GETPID, nr::GETTID, nr::TGKILL,
     nr::FUTEX, nr::SCHED_YIELD, nr::CLOCK_GETTIME, nr::CLOCK_NANOSLEEP, nr::NANOSLEEP, nr::EVENTFD2,
     nr::PREADV, nr::PWRITEV, nr::SET_ROBUST_LIST, nr::RSEQ, nr::PRCTL, nr::SIGALTSTACK,
     nr::RESTART_SYSCALL, nr::IO_URING_SETUP, nr::IO_URING_ENTER, nr::IO_URING_REGISTER, nr::STATX,
-    nr::FSTATAT64, nr::GETRANDOM, nr::FSTATFS, nr::STATFS, nr::MREMAP, nr::FALLOCATE,
+    nr::FSTATAT64, nr::GETRANDOM, nr::FSTATFS, nr::STATFS, nr::MREMAP, nr::FALLOCATE, nr::GETDENTS64,
+    nr::MEMFD_CREATE, nr::SECCOMP,
+    nr::LANDLOCK_CREATE_RULESET, nr::LANDLOCK_ADD_RULE, nr::LANDLOCK_RESTRICT_SELF,
 ];
 
-const STATIC_MAIN_BPF: [SockFilter; MAIN_SYSCALLS.len() + 6] = build_allowlist::<{ MAIN_SYSCALLS.len() }, { MAIN_SYSCALLS.len() + 6 }>(MAIN_SYSCALLS);
+#[cfg(target_arch = "x86_64")]
+const BLK_SYSCALLS: [usize; 28] = [
+    nr::READ, nr::WRITE, nr::CLOSE, nr::PREADV, nr::PWRITEV, nr::PREAD64, nr::PWRITE64,
+    nr::FDATASYNC, nr::POLL, nr::FUTEX, nr::CLOCK_GETTIME, nr::CLOCK_NANOSLEEP, nr::NANOSLEEP,
+    nr::IO_URING_ENTER, nr::MMAP, nr::MUNMAP, nr::MREMAP, nr::BRK, nr::MADVISE, nr::FALLOCATE,
+    nr::IOCTL, nr::RESTART_SYSCALL, nr::SIGALTSTACK, nr::RT_SIGPROCMASK, nr::RT_SIGRETURN,
+    nr::SCHED_YIELD, nr::EXIT, nr::EXIT_GROUP,
+];
+
+#[cfg(target_arch = "aarch64")]
+const BLK_SYSCALLS: [usize; 28] = [
+    nr::READ, nr::WRITE, nr::CLOSE, nr::PREADV, nr::PWRITEV, nr::PREAD64, nr::PWRITE64,
+    nr::FDATASYNC, nr::PPOLL, nr::FUTEX, nr::CLOCK_GETTIME, nr::CLOCK_NANOSLEEP, nr::NANOSLEEP,
+    nr::IO_URING_ENTER, nr::MMAP, nr::MUNMAP, nr::MREMAP, nr::BRK, nr::MADVISE, nr::FALLOCATE,
+    nr::IOCTL, nr::RESTART_SYSCALL, nr::SIGALTSTACK, nr::RT_SIGPROCMASK, nr::RT_SIGRETURN,
+    nr::SCHED_YIELD, nr::EXIT, nr::EXIT_GROUP,
+];
+
+#[cfg(target_arch = "x86_64")]
+const POLLER_SYSCALLS: [usize; 27] = [
+    nr::READ, nr::WRITE, nr::WRITEV, nr::CLOSE, nr::POLL, nr::SOCKET, nr::CONNECT, nr::ACCEPT4,
+    nr::FCNTL, nr::SETSOCKOPT, nr::IOCTL, nr::FUTEX, nr::CLOCK_GETTIME, nr::CLOCK_NANOSLEEP,
+    nr::NANOSLEEP, nr::RESTART_SYSCALL, nr::SIGALTSTACK, nr::RT_SIGPROCMASK, nr::RT_SIGRETURN,
+    nr::MMAP, nr::MUNMAP, nr::MREMAP, nr::BRK, nr::MADVISE, nr::SCHED_YIELD, nr::EXIT, nr::EXIT_GROUP,
+];
+
+#[cfg(target_arch = "aarch64")]
+const POLLER_SYSCALLS: [usize; 27] = [
+    nr::READ, nr::WRITE, nr::WRITEV, nr::CLOSE, nr::PPOLL, nr::SOCKET, nr::CONNECT, nr::ACCEPT4,
+    nr::FCNTL, nr::SETSOCKOPT, nr::IOCTL, nr::FUTEX, nr::CLOCK_GETTIME, nr::CLOCK_NANOSLEEP,
+    nr::NANOSLEEP, nr::RESTART_SYSCALL, nr::SIGALTSTACK, nr::RT_SIGPROCMASK, nr::RT_SIGRETURN,
+    nr::MMAP, nr::MUNMAP, nr::MREMAP, nr::BRK, nr::MADVISE, nr::SCHED_YIELD, nr::EXIT, nr::EXIT_GROUP,
+];
+
+const STATIC_MAIN_BPF: [SockFilter; MAIN_SYSCALLS.len() + 6] =
+    build_allowlist::<{ MAIN_SYSCALLS.len() }, { MAIN_SYSCALLS.len() + 6 }>(MAIN_SYSCALLS);
+const STATIC_BLK_BPF: [SockFilter; BLK_SYSCALLS.len() + 6] =
+    build_allowlist::<{ BLK_SYSCALLS.len() }, { BLK_SYSCALLS.len() + 6 }>(BLK_SYSCALLS);
+const STATIC_POLLER_BPF: [SockFilter; POLLER_SYSCALLS.len() + 6] =
+    build_allowlist::<{ POLLER_SYSCALLS.len() }, { POLLER_SYSCALLS.len() + 6 }>(POLLER_SYSCALLS);
 
 const VCPU_IOCTLS: [u32; 9] = [
     0xae80,      // KVM_RUN
@@ -215,7 +257,20 @@ const fn build_vcpu_bpf<const N: usize, const M: usize>(ioctls: [u32; N]) -> [So
     prog
 }
 
-const STATIC_VCPU_BPF: [SockFilter; VCPU_IOCTLS.len() + 6] = build_vcpu_bpf::<{ VCPU_IOCTLS.len() }, { VCPU_IOCTLS.len() + 6 }>(VCPU_IOCTLS);
+const STATIC_VCPU_BPF: [SockFilter; VCPU_IOCTLS.len() + 6] =
+    build_vcpu_bpf::<{ VCPU_IOCTLS.len() }, { VCPU_IOCTLS.len() + 6 }>(VCPU_IOCTLS);
+
+fn install_thread_bpf(prog: &[SockFilter]) -> bool {
+    let fp = SockFprog {
+        len: prog.len() as u16,
+        filter: prog.as_ptr(),
+    };
+    unsafe {
+        let _ = sys::syscall5(nr::PRCTL, sys::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+        let r = sys::syscall5(nr::PRCTL, sys::PR_SET_SECCOMP, 2, &fp as *const _ as usize, 0, 0);
+        sys::cvt(r).is_ok()
+    }
+}
 
 pub fn apply_seccomp_main() -> bool {
     let fp = SockFprog {
@@ -234,13 +289,13 @@ pub fn apply_seccomp_main() -> bool {
 }
 
 pub fn apply_seccomp_vcpu_thread() -> bool {
-    let fp = SockFprog {
-        len: STATIC_VCPU_BPF.len() as u16,
-        filter: STATIC_VCPU_BPF.as_ptr(),
-    };
-    unsafe {
-        let _ = sys::syscall5(nr::PRCTL, sys::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-        let r = sys::syscall5(nr::PRCTL, sys::PR_SET_SECCOMP, 2, &fp as *const _ as usize, 0, 0);
-        sys::cvt(r).is_ok()
-    }
+    install_thread_bpf(&STATIC_VCPU_BPF)
+}
+
+pub fn apply_seccomp_blk_thread() -> bool {
+    install_thread_bpf(&STATIC_BLK_BPF)
+}
+
+pub fn apply_seccomp_poller_thread() -> bool {
+    install_thread_bpf(&STATIC_POLLER_BPF)
 }

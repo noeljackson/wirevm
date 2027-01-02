@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, rust-port]
   pull_request:
 
 permissions:
@@ -37,3 +37,31 @@ jobs:
           file wirevm-aarch64-linux | grep -q "statically linked"
           ls -lh wirevm-x86_64-linux wirevm-aarch64-linux
           sha256sum wirevm-x86_64-linux wirevm-aarch64-linux
+
+  rust-test-build-fuzz:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust musl targets
+        run: |
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+
+      - name: Unit and ABI tests
+        run: cargo test
+
+      - name: Boundary fuzz smoke (6 targets x 50k iters)
+        run: cargo run --release --bin wirevm-rs-fuzz -- --iters 50000
+
+      - name: Build static musl binaries (x86_64 + aarch64)
+        run: |
+          cargo build --release --target x86_64-unknown-linux-musl --bin wirevm-rs
+          cargo build --release --target aarch64-unknown-linux-musl --bin wirevm-rs
+          file target/x86_64-unknown-linux-musl/release/wirevm-rs target/aarch64-unknown-linux-musl/release/wirevm-rs
+          file target/x86_64-unknown-linux-musl/release/wirevm-rs | grep -q "static"
+          file target/aarch64-unknown-linux-musl/release/wirevm-rs | grep -q "statically linked"
+          ls -lh target/x86_64-unknown-linux-musl/release/wirevm-rs target/aarch64-unknown-linux-musl/release/wirevm-rs
+          sha256sum target/x86_64-unknown-linux-musl/release/wirevm-rs target/aarch64-unknown-linux-musl/release/wirevm-rs

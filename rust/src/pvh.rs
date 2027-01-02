@@ -1,9 +1,9 @@
-//! Direct PVH ELF64 + Linux x86 bzImage kernel loader and BSP vCPU initialization.
+//! Direct zero-copy PVH ELF64 + Linux x86 bzImage kernel loader and BSP vCPU initialization.
+//! Reads kernel segments and initramfs via pread() straight into guest RAM (zero heap copy).
 use crate::acpi;
 use crate::kvm::{self, GuestMem, KvmRegs, KvmSegment, KvmSregs};
 use crate::sys;
-use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::os::fd::RawFd;
 
 const CMDLINE_GPA: u64 = 0x2_0000;
@@ -22,11 +22,45 @@ pub struct BootTarget {
     pub is_bzimage: bool,
 }
 
-fn read_file_bytes(path: &str) -> io::Result<Vec<u8>> {
-    let mut f = File::open(path)?;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf)?;
-    Ok(buf)
+fn pread_exact(fd: RawFd, dst: &mut [u8], mut off: u64) -> io::Result<()> {
+    let mut done = 0usize;
+    while done < dst.len() {
+        let n = sys::pread_fd(fd, &mut dst[done..], off)?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short kernel read"));
+        }
+        done += n;
+        off += n as u64;
+    }
+    Ok(())
+}
+
+fn pread_into_guest(fd: RawFd, mem: GuestMem, gpa: u64, file_off: u64, len: usize) -> io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let ptr = mem
+        .slice_ptr(gpa, len)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "guest mem out of bounds"))?;
+    let dst = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+    pread_exact(fd, dst, file_off)
+}
+
+fn load_initramfs_into_guest(mem: GuestMem, path: &str, min_gpa: u64) -> io::Result<(u64, u64)> {
+    let fd = sys::open_path(path, sys::O_RDONLY | sys::O_CLOEXEC, 0)?;
+    let fsize = match sys::file_size(fd) {
+        Ok(sz) => sz,
+        Err(e) => {
+            sys::close_fd(fd);
+            return Err(e);
+        }
+    };
+    let low_lim = mem.size.min(kvm::PCI_MMIO_HOLE_START);
+    let initrd_gpa = (low_lim.saturating_sub(fsize) & !0xfff).max((min_gpa + 0xfff) & !0xfff);
+    let res = pread_into_guest(fd, mem, initrd_gpa, 0, fsize as usize);
+    sys::close_fd(fd);
+    res?;
+    Ok((initrd_gpa, fsize))
 }
 
 pub fn load_pvh_kernel(
@@ -35,78 +69,93 @@ pub fn load_pvh_kernel(
     initramfs_path: Option<&str>,
     cmdline: &str,
 ) -> io::Result<BootTarget> {
-    let kbytes = read_file_bytes(kernel_path)?;
-    if kbytes.len() >= 0x250
-        && u16::from_le_bytes([kbytes[0x1fe], kbytes[0x1ff]]) == 0xaa55
-        && &kbytes[0x202..0x206] == b"HdrS"
+    let fd = sys::open_path(kernel_path, sys::O_RDONLY | sys::O_CLOEXEC, 0)?;
+    let res = load_pvh_kernel_fd(mem, fd, initramfs_path, cmdline);
+    sys::close_fd(fd);
+    res
+}
+
+fn load_pvh_kernel_fd(
+    mem: GuestMem,
+    fd: RawFd,
+    initramfs_path: Option<&str>,
+    cmdline: &str,
+) -> io::Result<BootTarget> {
+    let ksize = sys::file_size(fd)? as usize;
+    let mut hdr = [0u8; 4096];
+    let hlen = ksize.min(hdr.len());
+    pread_exact(fd, &mut hdr[..hlen], 0)?;
+
+    if hlen >= 0x250
+        && u16::from_le_bytes([hdr[0x1fe], hdr[0x1ff]]) == 0xaa55
+        && &hdr[0x202..0x206] == b"HdrS"
     {
-        return load_bzimage(mem, &kbytes, initramfs_path, cmdline);
+        return load_bzimage_fd(mem, fd, ksize, &hdr[..hlen], initramfs_path, cmdline);
     }
 
-    if kbytes.len() < 64 || &kbytes[0..4] != b"\x7fELF" || kbytes[4] != 2 {
+    if hlen < 64 || &hdr[0..4] != b"\x7fELF" || hdr[4] != 2 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported kernel image"));
     }
 
-    let e_phoff = u64::from_le_bytes(kbytes[32..40].try_into().unwrap()) as usize;
-    let e_phentsize = u16::from_le_bytes(kbytes[54..56].try_into().unwrap()) as usize;
-    let e_phnum = u16::from_le_bytes(kbytes[56..58].try_into().unwrap()) as usize;
-    let mut entry_gpa = u64::from_le_bytes(kbytes[24..32].try_into().unwrap());
+    let e_phoff = u64::from_le_bytes(hdr[32..40].try_into().unwrap()) as usize;
+    let e_phentsize = u16::from_le_bytes(hdr[54..56].try_into().unwrap()) as usize;
+    let e_phnum = u16::from_le_bytes(hdr[56..58].try_into().unwrap()) as usize;
+    let mut entry_gpa = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
     let mut high_end: u64 = 0x20_0000;
 
+    let ph_total = e_phnum.saturating_mul(e_phentsize);
+    let mut ph_buf = vec![0u8; ph_total];
+    pread_exact(fd, &mut ph_buf, e_phoff as u64)?;
+
     for i in 0..e_phnum {
-        let off = e_phoff + i * e_phentsize;
-        if off + 56 > kbytes.len() {
+        let off = i * e_phentsize;
+        if off + 56 > ph_buf.len() {
             break;
         }
-        let p_type = u32::from_le_bytes(kbytes[off..off + 4].try_into().unwrap());
-        let p_offset = u64::from_le_bytes(kbytes[off + 8..off + 16].try_into().unwrap()) as usize;
-        let p_paddr = u64::from_le_bytes(kbytes[off + 24..off + 32].try_into().unwrap());
-        let p_filesz = u64::from_le_bytes(kbytes[off + 32..off + 40].try_into().unwrap()) as usize;
-        let p_memsz = u64::from_le_bytes(kbytes[off + 40..off + 48].try_into().unwrap()) as usize;
+        let p_type = u32::from_le_bytes(ph_buf[off..off + 4].try_into().unwrap());
+        let p_offset = u64::from_le_bytes(ph_buf[off + 8..off + 16].try_into().unwrap());
+        let p_paddr = u64::from_le_bytes(ph_buf[off + 24..off + 32].try_into().unwrap());
+        let p_filesz = u64::from_le_bytes(ph_buf[off + 32..off + 40].try_into().unwrap()) as usize;
+        let p_memsz = u64::from_le_bytes(ph_buf[off + 40..off + 48].try_into().unwrap()) as usize;
         if p_type == 1 && p_memsz > 0 {
-            if p_offset + p_filesz <= kbytes.len() {
-                mem.write_bytes(p_paddr, &kbytes[p_offset..p_offset + p_filesz])?;
+            if (p_offset as usize).saturating_add(p_filesz) <= ksize && p_filesz > 0 {
+                pread_into_guest(fd, mem, p_paddr, p_offset, p_filesz)?;
             }
             if p_memsz > p_filesz {
                 mem.zero_range(p_paddr + p_filesz as u64, p_memsz - p_filesz)?;
             }
             high_end = high_end.max(p_paddr + p_memsz as u64);
-        } else if p_type == 4 && p_offset + p_filesz <= kbytes.len() {
-            // PT_NOTE: scan for XEN_ELFNOTE_PHYS32_ENTRY
-            let mut noff = p_offset;
-            let nend = p_offset + p_filesz;
-            while noff + 12 <= nend {
-                let namesz = u32::from_le_bytes(kbytes[noff..noff + 4].try_into().unwrap()) as usize;
-                let descsz = u32::from_le_bytes(kbytes[noff + 4..noff + 8].try_into().unwrap()) as usize;
-                let ntype = u32::from_le_bytes(kbytes[noff + 8..noff + 12].try_into().unwrap());
-                let name_a = (namesz + 3) & !3;
-                let desc_a = (descsz + 3) & !3;
-                if ntype == XEN_ELFNOTE_PHYS32_ENTRY && descsz >= 4 && noff + 12 + name_a + 4 <= nend {
-                    entry_gpa = u32::from_le_bytes(kbytes[noff + 12 + name_a..noff + 12 + name_a + 4].try_into().unwrap()) as u64;
+        } else if p_type == 4 && p_filesz > 0 && p_filesz <= 65536 {
+            let mut nbuf = vec![0u8; p_filesz];
+            if pread_exact(fd, &mut nbuf, p_offset).is_ok() {
+                let mut noff = 0usize;
+                while noff + 12 <= nbuf.len() {
+                    let namesz = u32::from_le_bytes(nbuf[noff..noff + 4].try_into().unwrap()) as usize;
+                    let descsz = u32::from_le_bytes(nbuf[noff + 4..noff + 8].try_into().unwrap()) as usize;
+                    let ntype = u32::from_le_bytes(nbuf[noff + 8..noff + 12].try_into().unwrap());
+                    let name_a = (namesz + 3) & !3;
+                    let desc_a = (descsz + 3) & !3;
+                    if ntype == XEN_ELFNOTE_PHYS32_ENTRY && descsz >= 4 && noff + 12 + name_a + 4 <= nbuf.len() {
+                        entry_gpa = u32::from_le_bytes(nbuf[noff + 12 + name_a..noff + 12 + name_a + 4].try_into().unwrap()) as u64;
+                    }
+                    noff += 12 + name_a + desc_a;
                 }
-                noff += 12 + name_a + desc_a;
             }
         }
     }
 
-    // Write cmdline
     mem.write_bytes(CMDLINE_GPA, cmdline.as_bytes())?;
     mem.write_bytes(CMDLINE_GPA + cmdline.len() as u64, &[0])?;
 
-    // Optional initramfs
     let mut nr_modules: u32 = 0;
     if let Some(ip) = initramfs_path {
-        let ibytes = read_file_bytes(ip)?;
-        let low_lim = mem.size.min(kvm::PCI_MMIO_HOLE_START);
-        let initrd_gpa = ((high_end + 0x10_0000) & !0xfff).min(low_lim.saturating_sub(ibytes.len() as u64) & !0xfff);
-        mem.write_bytes(initrd_gpa, &ibytes)?;
+        let (initrd_gpa, initrd_len) = load_initramfs_into_guest(mem, ip, high_end + 0x10_0000)?;
         mem.zero_range(PVH_MODLIST_GPA, 32)?;
         mem.write_u64_le(PVH_MODLIST_GPA, initrd_gpa)?;
-        mem.write_u64_le(PVH_MODLIST_GPA + 8, ibytes.len() as u64)?;
+        mem.write_u64_le(PVH_MODLIST_GPA + 8, initrd_len)?;
         nr_modules = 1;
     }
 
-    // PVH memory map
     let low_end = mem.size.min(kvm::PCI_MMIO_HOLE_START);
     let mut mmap_entries: u32 = 0;
     let write_e820 = |idx: u32, addr: u64, sz: u64, ty: u32| -> io::Result<()> {
@@ -126,10 +175,9 @@ pub fn load_pvh_kernel(
         mmap_entries += 1;
     }
 
-    // hvm_start_info
     mem.zero_range(PVH_START_INFO_GPA, 64)?;
     mem.write_u32_le(PVH_START_INFO_GPA, XEN_HVM_START_MAGIC)?;
-    mem.write_u32_le(PVH_START_INFO_GPA + 4, 1)?; // version = 1
+    mem.write_u32_le(PVH_START_INFO_GPA + 4, 1)?;
     mem.write_u32_le(PVH_START_INFO_GPA + 12, nr_modules)?;
     mem.write_u64_le(PVH_START_INFO_GPA + 16, PVH_MODLIST_GPA)?;
     mem.write_u64_le(PVH_START_INFO_GPA + 24, CMDLINE_GPA)?;
@@ -143,43 +191,44 @@ pub fn load_pvh_kernel(
     })
 }
 
-fn load_bzimage(
+fn load_bzimage_fd(
     mem: GuestMem,
-    kbytes: &[u8],
+    fd: RawFd,
+    ksize: usize,
+    hdr: &[u8],
     initramfs_path: Option<&str>,
     cmdline: &str,
 ) -> io::Result<BootTarget> {
-    let mut setup_sects = kbytes[0x1f1] as usize;
+    let mut setup_sects = hdr[0x1f1] as usize;
     if setup_sects == 0 {
         setup_sects = 4;
     }
-    let setup_len = ((setup_sects + 1) * 512).min(kbytes.len());
-    let payload = &kbytes[setup_len..];
-    mem.write_bytes(BZIMAGE_LOAD_GPA, payload)?;
+    let setup_len = ((setup_sects + 1) * 512).min(ksize);
+    let payload_len = ksize - setup_len;
+    // Zero-copy pread straight from bzImage payload into guest RAM at 1 MiB
+    pread_into_guest(fd, mem, BZIMAGE_LOAD_GPA, setup_len as u64, payload_len)?;
 
     mem.write_bytes(CMDLINE_GPA, cmdline.as_bytes())?;
     mem.write_bytes(CMDLINE_GPA + cmdline.len() as u64, &[0])?;
 
     mem.zero_range(ZERO_PAGE_GPA, 4096)?;
-    let hdr_end = (0x202 + kbytes[0x201] as usize).min(setup_len).min(4096);
+    let hdr_end = (0x202 + hdr[0x201] as usize).min(setup_len).min(hdr.len());
     if hdr_end > 0x1f1 {
-        mem.write_bytes(ZERO_PAGE_GPA + 0x1f1, &kbytes[0x1f1..hdr_end])?;
+        mem.write_bytes(ZERO_PAGE_GPA + 0x1f1, &hdr[0x1f1..hdr_end])?;
     }
-    mem.write_bytes(ZERO_PAGE_GPA + 0x210, &[0xff])?; // type_of_loader
-    mem.write_bytes(ZERO_PAGE_GPA + 0x211, &[0x81])?; // loadflags: LOADED_HIGH | CAN_USE_HEAP
+    mem.write_bytes(ZERO_PAGE_GPA + 0x210, &[0xff])?;
+    mem.write_bytes(ZERO_PAGE_GPA + 0x211, &[0x81])?;
     mem.write_u32_le(ZERO_PAGE_GPA + 0x228, CMDLINE_GPA as u32)?;
     mem.write_u64_le(ZERO_PAGE_GPA + 0x70, acpi::ACPI_RSDP_GPA)?;
 
     let low_end = mem.size.min(kvm::PCI_MMIO_HOLE_START);
     if let Some(ip) = initramfs_path {
-        let ibytes = read_file_bytes(ip)?;
-        let initrd_gpa = (low_end.saturating_sub(ibytes.len() as u64) & !0xfff).max(BZIMAGE_LOAD_GPA + payload.len() as u64 + 0x10_0000);
-        mem.write_bytes(initrd_gpa, &ibytes)?;
+        let (initrd_gpa, initrd_len) =
+            load_initramfs_into_guest(mem, ip, BZIMAGE_LOAD_GPA + payload_len as u64 + 0x10_0000)?;
         mem.write_u32_le(ZERO_PAGE_GPA + 0x218, initrd_gpa as u32)?;
-        mem.write_u32_le(ZERO_PAGE_GPA + 0x21c, ibytes.len() as u32)?;
+        mem.write_u32_le(ZERO_PAGE_GPA + 0x21c, initrd_len as u32)?;
     }
 
-    // E820 table in boot_params (offset 0x2d0, count at 0x1e8)
     let mut n_e820: u8 = 0;
     let mut add_e820 = |addr: u64, sz: u64, ty: u32| -> io::Result<()> {
         let base = ZERO_PAGE_GPA + 0x2d0 + (n_e820 as u64) * 20;
@@ -234,7 +283,7 @@ pub fn configure_pvh_bsp(vcpu_fd: RawFd, target: BootTarget) -> io::Result<()> {
     sregs.ss = data_seg;
     sregs.gdt.base = GDT_GPA;
     sregs.gdt.limit = 23;
-    sregs.cr0 = 0x1; // Protected mode (PE)
+    sregs.cr0 = 0x1;
     sregs.cr4 = 0;
     sregs.efer = 0;
     sys::ioctl(vcpu_fd, kvm::KVM_SET_SREGS, &sregs as *const _ as usize)?;

@@ -31,6 +31,12 @@ pub trait ApiHandler: Send + Sync {
     fn get_memory_actual_size(&self) -> u64;
     fn get_counters_json(&self) -> String;
     fn get_config_json(&self) -> String;
+    fn vm_create(&self, _body: &str) -> bool {
+        false
+    }
+    fn vm_boot(&self) -> bool {
+        false
+    }
     fn vm_restore(&self, _dir: &str, _mem_mode: Option<&str>, _uffd_sock: Option<&str>, _do_resume: bool, _do_prefault: bool) -> bool {
         false
     }
@@ -99,6 +105,18 @@ fn dispatch_request(cfd: RawFd, req: &[u8], ctx: &ApiCtx) -> bool {
             if cfg.is_empty() { "{}" } else { &cfg }
         );
         send_http(cfd, "200 OK", &out, keep_alive);
+    } else if req_str.starts_with("PUT /api/v1/vm.create ") {
+        if ctx.handler.vm_create(body) {
+            send_http(cfd, "204 No Content", "", keep_alive);
+        } else {
+            send_http(cfd, "500 Internal Server Error", "[\"vm.create failed\"]", keep_alive);
+        }
+    } else if req_str.starts_with("PUT /api/v1/vm.boot ") {
+        if ctx.handler.vm_boot() {
+            send_http(cfd, "204 No Content", "", keep_alive);
+        } else {
+            send_http(cfd, "500 Internal Server Error", "[\"vm.boot failed\"]", keep_alive);
+        }
     } else if req_str.starts_with("GET /api/v1/vm.counters ") {
         let out = ctx.handler.get_counters_json();
         send_http(cfd, "200 OK", &out, keep_alive);

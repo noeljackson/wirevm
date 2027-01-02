@@ -1,7 +1,10 @@
-//! Multi-queue virtio-blk with ioeventfd/irqfd, O_DIRECT, DISCARD, shared TokenBucket rate limits, and online resize.
+//! Multi-queue virtio-blk with native Linux io_uring pipelined async READV/WRITEV, ioeventfd/irqfd,
+//! O_DIRECT, DISCARD, shared TokenBucket rate limits, online resize, and per-thread seccomp-BPF.
 #![allow(dead_code)]
 
+use crate::io_uring::{self, IoUring, IoUringCqe};
 use crate::kvm::{self, GuestMem, KvmIoeventfd, KvmIrqfd};
+use crate::security;
 use crate::sys::{self, IoVec, PollFd};
 use crate::virtio::{self, VirtQueue, VirtioMmioState, VRING_DESC_F_INDIRECT, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
 use std::io;
@@ -405,6 +408,65 @@ impl VirtioBlk {
     }
 }
 
+struct PendingIo {
+    iovs: [IoVec; 256],
+    status_gpa: u64,
+    head: u16,
+    used_len: u32,
+}
+
+impl Default for PendingIo {
+    fn default() -> Self {
+        Self {
+            iovs: [IoVec { base: std::ptr::null_mut(), len: 0 }; 256],
+            status_gpa: 0,
+            head: 0,
+            used_len: 1,
+        }
+    }
+}
+
+fn flush_pending_uring(
+    ring: &mut IoUring,
+    pending: &[PendingIo],
+    pending_count: &mut usize,
+    mem: GuestMem,
+    used_gpa: u64,
+    qsize: u16,
+    next_used: &mut u16,
+    did_any: &mut bool,
+) {
+    if *pending_count == 0 {
+        return;
+    }
+    let want = *pending_count as u32;
+    let _ = ring.submit_and_wait(want);
+    let mut cqes = [IoUringCqe::default(); 64];
+    let mut remaining = *pending_count;
+    while remaining > 0 {
+        let got = ring.drain_cqes(&mut cqes);
+        if got == 0 {
+            let _ = ring.submit_and_wait(remaining as u32);
+            continue;
+        }
+        for cqe in &cqes[..got] {
+            let idx = cqe.user_data as usize;
+            if idx < *pending_count {
+                let p = &pending[idx];
+                let st = if cqe.res >= 0 { VIRTIO_BLK_S_OK } else { VIRTIO_BLK_S_IOERR };
+                let _ = mem.write_bytes(p.status_gpa, &[st]);
+                let uslot = (*next_used % qsize) as u64;
+                let _ = mem.write_u32_le(used_gpa + 4 + uslot * 8, p.head as u32);
+                let _ = mem.write_u32_le(used_gpa + 4 + uslot * 8 + 4, if cqe.res >= 0 { p.used_len } else { 1 });
+                *next_used = next_used.wrapping_add(1);
+                *did_any = true;
+            }
+        }
+        remaining = remaining.saturating_sub(got);
+    }
+    *pending_count = 0;
+}
+
 pub fn blk_worker_loop(w: Arc<BlkQueueWorker>) {
     while w.active.load(Ordering::Acquire) == 0 {
         if kvm::G_SHUTDOWN.load(Ordering::Acquire) != 0 || w.stop.load(Ordering::Acquire) != 0 {
@@ -421,6 +483,17 @@ pub fn blk_worker_loop(w: Arc<BlkQueueWorker>) {
             g.used_gpa, g.qsize, g.serial, g.serial_len, mem, g.bw.clone(), g.ops.clone(),
         )
     };
+
+    let mut ring_opt = IoUring::new(128).ok().map(|mut r| {
+        r.register_file(disk_fd);
+        r
+    });
+
+    // Enforce minimal per-thread Seccomp-BPF filter after io_uring setup
+    let _ = security::apply_seccomp_blk_thread();
+
+    let mut pending: Vec<PendingIo> = (0..64).map(|_| PendingIo::default()).collect();
+    let mut pending_count = 0usize;
 
     let mut pfd = [PollFd {
         fd: kick_fd,
@@ -451,7 +524,6 @@ pub fn blk_worker_loop(w: Arc<BlkQueueWorker>) {
             let Some(head) = mem.read_u16_le(avail_gpa + 4 + slot * 2) else { break };
             next_avail = next_avail.wrapping_add(1);
 
-            // Walk descriptor chain (supports indirect descriptors)
             let mut chain_descs = [virtio::VringDesc::default(); 260];
             let mut nchain = 0usize;
             let mut cur = head;
@@ -513,6 +585,7 @@ pub fn blk_worker_loop(w: Arc<BlkQueueWorker>) {
 
             let mut used_len = 1u32;
             let mut status = VIRTIO_BLK_S_OK;
+            let mut deferred = false;
 
             if req_type == VIRTIO_BLK_T_IN || req_type == VIRTIO_BLK_T_OUT {
                 TokenBucket::consume_shared(&ops, 1);
@@ -524,51 +597,108 @@ pub fn blk_worker_loop(w: Arc<BlkQueueWorker>) {
             match req_type {
                 VIRTIO_BLK_T_IN => {
                     if let Some(mut boff) = byte_off {
-                        let mut niov = 0usize;
-                        let mut total_len = 0u32;
-                        let mut ok = true;
-                        for d in &data_descs[..n_data] {
-                            if d.len == 0 {
-                                continue;
+                        if mmap_ptr.is_null() && ring_opt.is_some() {
+                            if pending_count >= 64 {
+                                flush_pending_uring(
+                                    ring_opt.as_mut().unwrap(),
+                                    &pending,
+                                    &mut pending_count,
+                                    mem,
+                                    used_gpa,
+                                    qsize,
+                                    &mut next_used,
+                                    &mut did_any,
+                                );
                             }
-                            if (d.flags & VRING_DESC_F_WRITE) == 0 {
-                                ok = false;
-                                break;
-                            }
-                            if !mmap_ptr.is_null() {
-                                let end = boff.saturating_add(d.len as u64) as usize;
-                                if end > mmap_len {
+                            let pw = &mut pending[pending_count];
+                            let mut niov = 0usize;
+                            let mut total_len = 0u32;
+                            let mut ok = true;
+                            for d in &data_descs[..n_data] {
+                                if d.len == 0 {
+                                    continue;
+                                }
+                                if (d.flags & VRING_DESC_F_WRITE) == 0 {
                                     ok = false;
                                     break;
                                 }
-                                let src = unsafe { std::slice::from_raw_parts(mmap_ptr.add(boff as usize), d.len as usize) };
-                                if mem.write_bytes(d.addr, src).is_err() {
-                                    ok = false;
-                                    break;
-                                }
-                                boff += d.len as u64;
-                                total_len += d.len;
-                            } else {
                                 let Some(ptr) = mem.slice_ptr(d.addr, d.len as usize) else {
                                     ok = false;
                                     break;
                                 };
-                                iovs[niov] = IoVec { base: ptr, len: d.len as usize };
-                                niov += 1;
+                                if niov > 0 && unsafe { pw.iovs[niov - 1].base.add(pw.iovs[niov - 1].len) } == ptr {
+                                    pw.iovs[niov - 1].len += d.len as usize;
+                                } else {
+                                    pw.iovs[niov] = IoVec { base: ptr, len: d.len as usize };
+                                    niov += 1;
+                                }
                                 total_len += d.len;
                             }
+                            if ok && niov > 0 && ring_opt.as_mut().unwrap().push_rwv(io_uring::IORING_OP_READV, disk_fd, &pw.iovs[..niov], boff, pending_count as u64) {
+                                pw.status_gpa = status_d.addr;
+                                pw.head = head;
+                                pw.used_len = 1 + total_len;
+                                pending_count += 1;
+                                deferred = true;
+                                kvm::G_STAT_BLK_READS.fetch_add(1, Ordering::Relaxed);
+                                kvm::G_STAT_BLK_READ_BYTES.fetch_add(total_len as u64, Ordering::Relaxed);
+                                w.read_ops.fetch_add(1, Ordering::Relaxed);
+                                w.read_bytes.fetch_add(total_len as u64, Ordering::Relaxed);
+                            } else if !ok {
+                                status = VIRTIO_BLK_S_IOERR;
+                            }
                         }
-                        if ok && niov > 0 && sys::preadv_fd(disk_fd, &iovs[..niov], byte_off.unwrap()).is_err() {
-                            ok = false;
-                        }
-                        if ok {
-                            used_len += total_len;
-                            kvm::G_STAT_BLK_READS.fetch_add(1, Ordering::Relaxed);
-                            kvm::G_STAT_BLK_READ_BYTES.fetch_add(total_len as u64, Ordering::Relaxed);
-                            w.read_ops.fetch_add(1, Ordering::Relaxed);
-                            w.read_bytes.fetch_add(total_len as u64, Ordering::Relaxed);
-                        } else {
-                            status = VIRTIO_BLK_S_IOERR;
+                        if !deferred && status == VIRTIO_BLK_S_OK {
+                            let mut niov = 0usize;
+                            let mut total_len = 0u32;
+                            let mut ok = true;
+                            for d in &data_descs[..n_data] {
+                                if d.len == 0 {
+                                    continue;
+                                }
+                                if (d.flags & VRING_DESC_F_WRITE) == 0 {
+                                    ok = false;
+                                    break;
+                                }
+                                if !mmap_ptr.is_null() {
+                                    let end = boff.saturating_add(d.len as u64) as usize;
+                                    if end > mmap_len {
+                                        ok = false;
+                                        break;
+                                    }
+                                    let src = unsafe { std::slice::from_raw_parts(mmap_ptr.add(boff as usize), d.len as usize) };
+                                    if mem.write_bytes(d.addr, src).is_err() {
+                                        ok = false;
+                                        break;
+                                    }
+                                    boff += d.len as u64;
+                                    total_len += d.len;
+                                } else {
+                                    let Some(ptr) = mem.slice_ptr(d.addr, d.len as usize) else {
+                                        ok = false;
+                                        break;
+                                    };
+                                    if niov > 0 && unsafe { iovs[niov - 1].base.add(iovs[niov - 1].len) } == ptr {
+                                        iovs[niov - 1].len += d.len as usize;
+                                    } else {
+                                        iovs[niov] = IoVec { base: ptr, len: d.len as usize };
+                                        niov += 1;
+                                    }
+                                    total_len += d.len;
+                                }
+                            }
+                            if ok && niov > 0 && sys::preadv_fd(disk_fd, &iovs[..niov], byte_off.unwrap()).is_err() {
+                                ok = false;
+                            }
+                            if ok {
+                                used_len += total_len;
+                                kvm::G_STAT_BLK_READS.fetch_add(1, Ordering::Relaxed);
+                                kvm::G_STAT_BLK_READ_BYTES.fetch_add(total_len as u64, Ordering::Relaxed);
+                                w.read_ops.fetch_add(1, Ordering::Relaxed);
+                                w.read_bytes.fetch_add(total_len as u64, Ordering::Relaxed);
+                            } else {
+                                status = VIRTIO_BLK_S_IOERR;
+                            }
                         }
                     } else {
                         status = VIRTIO_BLK_S_IOERR;
@@ -577,38 +707,94 @@ pub fn blk_worker_loop(w: Arc<BlkQueueWorker>) {
                 VIRTIO_BLK_T_OUT => {
                     if readonly || byte_off.is_none() {
                         status = VIRTIO_BLK_S_IOERR;
-                    } else {
-                        let mut niov = 0usize;
-                        let mut total_len = 0u32;
-                        let mut ok = true;
-                        for d in &data_descs[..n_data] {
-                            if d.len == 0 {
-                                continue;
+                    } else if n_data > 0 {
+                        let boff = byte_off.unwrap();
+                        if ring_opt.is_some() {
+                            if pending_count >= 64 {
+                                flush_pending_uring(
+                                    ring_opt.as_mut().unwrap(),
+                                    &pending,
+                                    &mut pending_count,
+                                    mem,
+                                    used_gpa,
+                                    qsize,
+                                    &mut next_used,
+                                    &mut did_any,
+                                );
                             }
-                            let Some(ptr) = mem.slice_ptr(d.addr, d.len as usize) else {
-                                ok = false;
-                                break;
-                            };
-                            iovs[niov] = IoVec { base: ptr, len: d.len as usize };
-                            niov += 1;
-                            total_len += d.len;
+                            let pw = &mut pending[pending_count];
+                            let mut niov = 0usize;
+                            let mut total_len = 0u32;
+                            let mut ok = true;
+                            for d in &data_descs[..n_data] {
+                                if d.len == 0 {
+                                    continue;
+                                }
+                                let Some(ptr) = mem.slice_ptr(d.addr, d.len as usize) else {
+                                    ok = false;
+                                    break;
+                                };
+                                if niov > 0 && unsafe { pw.iovs[niov - 1].base.add(pw.iovs[niov - 1].len) } == ptr {
+                                    pw.iovs[niov - 1].len += d.len as usize;
+                                } else {
+                                    pw.iovs[niov] = IoVec { base: ptr, len: d.len as usize };
+                                    niov += 1;
+                                }
+                                total_len += d.len;
+                            }
+                            if ok && niov > 0 && ring_opt.as_mut().unwrap().push_rwv(io_uring::IORING_OP_WRITEV, disk_fd, &pw.iovs[..niov], boff, pending_count as u64) {
+                                pw.status_gpa = status_d.addr;
+                                pw.head = head;
+                                pw.used_len = 1;
+                                pending_count += 1;
+                                deferred = true;
+                                kvm::G_STAT_BLK_WRITES.fetch_add(1, Ordering::Relaxed);
+                                kvm::G_STAT_BLK_WRITE_BYTES.fetch_add(total_len as u64, Ordering::Relaxed);
+                                w.write_ops.fetch_add(1, Ordering::Relaxed);
+                                w.write_bytes.fetch_add(total_len as u64, Ordering::Relaxed);
+                            } else if !ok {
+                                status = VIRTIO_BLK_S_IOERR;
+                            }
                         }
-                        if !ok || (niov > 0 && sys::pwritev_fd(disk_fd, &iovs[..niov], byte_off.unwrap()).is_err()) {
-                            status = VIRTIO_BLK_S_IOERR;
-                        } else {
-                            kvm::G_STAT_BLK_WRITES.fetch_add(1, Ordering::Relaxed);
-                            kvm::G_STAT_BLK_WRITE_BYTES.fetch_add(total_len as u64, Ordering::Relaxed);
-                            w.write_ops.fetch_add(1, Ordering::Relaxed);
-                            w.write_bytes.fetch_add(total_len as u64, Ordering::Relaxed);
+                        if !deferred && status == VIRTIO_BLK_S_OK {
+                            let mut niov = 0usize;
+                            let mut total_len = 0u32;
+                            let mut ok = true;
+                            for d in &data_descs[..n_data] {
+                                if d.len == 0 {
+                                    continue;
+                                }
+                                let Some(ptr) = mem.slice_ptr(d.addr, d.len as usize) else {
+                                    ok = false;
+                                    break;
+                                };
+                                iovs[niov] = IoVec { base: ptr, len: d.len as usize };
+                                niov += 1;
+                                total_len += d.len;
+                            }
+                            if !ok || (niov > 0 && sys::pwritev_fd(disk_fd, &iovs[..niov], boff).is_err()) {
+                                status = VIRTIO_BLK_S_IOERR;
+                            } else {
+                                kvm::G_STAT_BLK_WRITES.fetch_add(1, Ordering::Relaxed);
+                                kvm::G_STAT_BLK_WRITE_BYTES.fetch_add(total_len as u64, Ordering::Relaxed);
+                                w.write_ops.fetch_add(1, Ordering::Relaxed);
+                                w.write_bytes.fetch_add(total_len as u64, Ordering::Relaxed);
+                            }
                         }
                     }
                 }
                 VIRTIO_BLK_T_FLUSH => {
+                    if let Some(ring) = ring_opt.as_mut() {
+                        flush_pending_uring(ring, &pending, &mut pending_count, mem, used_gpa, qsize, &mut next_used, &mut did_any);
+                    }
                     if !readonly && sys::fdatasync_fd(disk_fd).is_err() {
                         status = VIRTIO_BLK_S_IOERR;
                     }
                 }
                 VIRTIO_BLK_T_DISCARD => {
+                    if let Some(ring) = ring_opt.as_mut() {
+                        flush_pending_uring(ring, &pending, &mut pending_count, mem, used_gpa, qsize, &mut next_used, &mut did_any);
+                    }
                     if readonly {
                         status = VIRTIO_BLK_S_IOERR;
                     } else {
@@ -654,12 +840,18 @@ pub fn blk_worker_loop(w: Arc<BlkQueueWorker>) {
                 _ => status = VIRTIO_BLK_S_UNSUPP,
             }
 
-            let _ = mem.write_bytes(status_d.addr, &[status]);
-            let uslot = (next_used % qsize) as u64;
-            let _ = mem.write_u32_le(used_gpa + 4 + uslot * 8, head as u32);
-            let _ = mem.write_u32_le(used_gpa + 4 + uslot * 8 + 4, used_len);
-            next_used = next_used.wrapping_add(1);
-            did_any = true;
+            if !deferred {
+                let _ = mem.write_bytes(status_d.addr, &[status]);
+                let uslot = (next_used % qsize) as u64;
+                let _ = mem.write_u32_le(used_gpa + 4 + uslot * 8, head as u32);
+                let _ = mem.write_u32_le(used_gpa + 4 + uslot * 8 + 4, used_len);
+                next_used = next_used.wrapping_add(1);
+                did_any = true;
+            }
+        }
+
+        if let Some(ring) = ring_opt.as_mut() {
+            flush_pending_uring(ring, &pending, &mut pending_count, mem, used_gpa, qsize, &mut next_used, &mut did_any);
         }
 
         w.next_avail.store(next_avail, Ordering::Release);

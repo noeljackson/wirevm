@@ -1,20 +1,8 @@
 //! wirevm-rs: Zero-dependency pure-Rust KVM microVM VMM (Metal V2 full parity).
-mod acpi;
-mod api;
-mod fw_cfg;
-mod json;
-mod kvm;
-mod migration;
-mod pvh;
-mod security;
-mod serial;
-mod sev_snp;
-mod snapshot;
-mod sys;
-mod uffd;
-mod virtio;
-mod virtio_blk;
-mod virtio_vsock;
+use wirevm_rs::{
+    acpi, api, fw_cfg, json, kvm, migration, pvh, security, serial, sev_snp, snapshot, sys, uffd,
+    virtio, virtio_blk, virtio_fs, virtio_vsock,
+};
 
 use api::{AddDiskOpts, ApiCtx, ApiHandler};
 use fw_cfg::FwCfg;
@@ -30,6 +18,7 @@ use std::thread;
 use std::time::Duration;
 use virtio::{VirtioBalloon, VirtioMem, VirtioRng};
 use virtio_blk::{DiskRateLimit, DiskSpec, TokenBucket, VirtioBlk};
+use virtio_fs::{FsSpec, VirtioFs};
 use virtio_vsock::{VirtioVsock, VsockSpec};
 
 struct CliConfig {
@@ -50,6 +39,7 @@ struct CliConfig {
     serial_enabled: bool,
     serial_file: Option<String>,
     disks: Vec<DiskSpec>,
+    fs_devs: Vec<FsSpec>,
     rate_limit_groups: HashMap<String, (Arc<Mutex<TokenBucket>>, Arc<Mutex<TokenBucket>>)>,
     rng_src: Option<String>,
     vsock: Option<VsockSpec>,
@@ -87,6 +77,7 @@ impl Default for CliConfig {
             serial_enabled: true,
             serial_file: None,
             disks: Vec::new(),
+            fs_devs: Vec::new(),
             rate_limit_groups: HashMap::new(),
             rng_src: None,
             vsock: None,
@@ -112,6 +103,7 @@ struct MmioBus {
     rng_slot: u32,
     vsock: Option<VirtioVsock>,
     vsock_slot: u32,
+    fs_devs: Vec<VirtioFs>,
     balloon: Option<VirtioBalloon>,
     balloon_slot: u32,
     vmem: Option<VirtioMem>,
@@ -128,6 +120,7 @@ impl MmioBus {
             rng_slot: u32::MAX,
             vsock: None,
             vsock_slot: u32::MAX,
+            fs_devs: Vec::new(),
             balloon: None,
             balloon_slot: u32::MAX,
             vmem: None,
@@ -149,6 +142,54 @@ impl MmioBus {
 
     fn memory_actual_size(&self, base_ram: u64) -> u64 {
         base_ram + self.vmem.as_ref().map_or(0, |v| v.plugged_size)
+    }
+
+    fn populate_from_cfg(&mut self, cfg: &CliConfig, vm_fd: RawFd, memfd: RawFd, guest_mem: GuestMem) -> io::Result<()> {
+        for ds in &cfg.disks {
+            let slot = self.alloc_slot();
+            self.disks.push(VirtioBlk::open(ds, slot, kvm::VIRTIO_MMIO_BASE_IRQ + slot)?);
+        }
+        if let Some(rsrc) = &cfg.rng_src {
+            let slot = self.alloc_slot();
+            self.rng_slot = slot;
+            self.rng = Some(VirtioRng::open(rsrc, kvm::VIRTIO_MMIO_BASE_IRQ + slot)?);
+        }
+        if let Some(vs) = &cfg.vsock {
+            let slot = self.alloc_slot();
+            self.vsock_slot = slot;
+            self.vsock = Some(VirtioVsock::new(vs, slot, kvm::VIRTIO_MMIO_BASE_IRQ + slot));
+        }
+        for fs_spec in &cfg.fs_devs {
+            let slot = self.alloc_slot();
+            self.fs_devs.push(VirtioFs::open(fs_spec, slot, kvm::VIRTIO_MMIO_BASE_IRQ + slot, memfd, guest_mem)?);
+        }
+        if cfg.balloon_enable {
+            let slot = self.alloc_slot();
+            self.balloon_slot = slot;
+            self.balloon = Some(VirtioBalloon::new(
+                kvm::VIRTIO_MMIO_BASE_IRQ + slot,
+                cfg.balloon_deflate_on_oom,
+                cfg.balloon_free_page_reporting,
+            ));
+        }
+        if cfg.hotplug_mem_mib > 0 {
+            let slot = self.alloc_slot();
+            self.vmem_slot = slot;
+            let hp_gpa = if guest_mem.size > kvm::PCI_MMIO_HOLE_START {
+                (kvm::PCI_MMIO_HOLE_END + (guest_mem.size - kvm::PCI_MMIO_HOLE_START) + VirtioMem::BLOCK_SIZE - 1)
+                    & !(VirtioMem::BLOCK_SIZE - 1)
+            } else {
+                kvm::PCI_MMIO_HOLE_END
+            };
+            self.vmem = Some(VirtioMem::new(
+                kvm::VIRTIO_MMIO_BASE_IRQ + slot,
+                vm_fd,
+                4,
+                hp_gpa,
+                cfg.hotplug_mem_mib * 1024 * 1024,
+            )?);
+        }
+        Ok(())
     }
 
     fn format_counters_json(&self) -> String {
@@ -202,6 +243,11 @@ impl MmioBus {
                 return Some(v.mmio_read(off, len));
             }
         }
+        for f in &self.fs_devs {
+            if f.slot == slot {
+                return Some(f.mmio_read(off, len));
+            }
+        }
         if let Some(b) = &self.balloon {
             if slot == self.balloon_slot {
                 return Some(b.mmio_read(off, len));
@@ -237,6 +283,12 @@ impl MmioBus {
         if let Some(v) = &mut self.vsock {
             if slot == self.vsock_slot {
                 v.mmio_write(vm_fd, mem, off, val);
+                return;
+            }
+        }
+        for f in &mut self.fs_devs {
+            if f.slot == slot {
+                f.mmio_write(vm_fd, off, val);
                 return;
             }
         }
@@ -403,6 +455,17 @@ fn build_config_json(cfg: &CliConfig, bus: &MmioBus) -> String {
             json::escape_str(&d.path), d.readonly, d.direct, d.sparse, json::escape_str(&d.id), json::escape_str(&d.serial)
         ));
     }
+    out.push_str("],\"fs\":[");
+    for (i, f) in cfg.fs_devs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"tag\":{},\"socket\":{}}}",
+            json::escape_str(&f.tag),
+            json::escape_str(&f.socket_path)
+        ));
+    }
     out.push_str("],\"vsock\":");
     if let Some(v) = &cfg.vsock {
         out.push_str(&format!(
@@ -531,6 +594,18 @@ fn apply_config_json(raw: &str, cfg: &mut CliConfig) {
             }
         }
     }
+    if cfg.fs_devs.is_empty() {
+        if let Some(fs) = doc.get("fs").and_then(|f| f.as_arr()) {
+            for f in fs {
+                if let (Some(tag), Some(sock)) = (f.get_str("tag"), f.get_str("socket")) {
+                    cfg.fs_devs.push(FsSpec {
+                        tag: tag.to_string(),
+                        socket_path: sock.to_string(),
+                    });
+                }
+            }
+        }
+    }
     if cfg.vsock.is_none() {
         if let Some(v) = doc.get("vsock") {
             if let (Some(cid), Some(sock)) = (v.get_u64("cid"), v.get_str("socket")) {
@@ -647,8 +722,8 @@ impl ApiHandler for LiveHandler {
         let w0 = blk.workers[0].clone();
         let w1 = blk.workers[1].clone();
         bus.disks.push(blk);
-        thread::spawn(move || virtio_blk::blk_worker_loop(w0));
-        thread::spawn(move || virtio_blk::blk_worker_loop(w1));
+        let _ = thread::Builder::new().stack_size(512 * 1024).spawn(move || virtio_blk::blk_worker_loop(w0));
+        let _ = thread::Builder::new().stack_size(512 * 1024).spawn(move || virtio_blk::blk_worker_loop(w1));
         true
     }
     fn resize_disk(&self, id: &str, new_size: u64) -> bool {
@@ -705,6 +780,361 @@ impl ApiHandler for LiveHandler {
     fn max_vcpus(&self) -> u32 {
         self.max_vcpus
     }
+}
+
+struct BareInner {
+    guest_mem: GuestMem,
+    num_vcpus: u32,
+    max_vcpus: u32,
+    boot_target: pvh::BootTarget,
+    nested_kvm: bool,
+    threads: Vec<thread::JoinHandle<()>>,
+}
+
+struct BareHandler {
+    kvm_fd: RawFd,
+    vm_fd: RawFd,
+    mmap_size: usize,
+    landlock_enable: bool,
+    ser: Arc<Mutex<Serial16550>>,
+    fw_cfg: Arc<Mutex<FwCfg>>,
+    bus: Arc<Mutex<MmioBus>>,
+    cfg: Arc<Mutex<CliConfig>>,
+    state: Mutex<BareInner>,
+}
+
+impl BareHandler {
+    fn apply_landlock_if_enabled(&self, cfg: &CliConfig) -> bool {
+        if !self.landlock_enable && !cfg.landlock_enable {
+            return true;
+        }
+        let mut rules = cfg.landlock_rules.clone();
+        if let Some(vs) = &cfg.vsock {
+            rules.push(LandlockRule {
+                path: parent_dir_of(&vs.socket_path),
+                allow_write: true,
+            });
+        }
+        security::apply_landlock(&rules)
+    }
+
+    fn spawn_workers(&self, is_restore: bool, start_paused: bool) -> bool {
+        let (guest_mem, num_vcpus, max_vcpus, boot_target, nested_kvm) = {
+            let st = self.state.lock().unwrap();
+            (st.guest_mem, st.num_vcpus, st.max_vcpus, st.boot_target, st.nested_kvm)
+        };
+        kvm::vcpu_signals_init(num_vcpus, max_vcpus);
+        if start_paused {
+            kvm::set_paused(true);
+        }
+
+        let mut handles = Vec::new();
+        let (has_vsock, blk_workers) = {
+            let b = self.bus.lock().unwrap();
+            let workers: Vec<_> = b.disks.iter().flat_map(|d| [d.workers[0].clone(), d.workers[1].clone()]).collect();
+            (b.vsock.is_some(), workers)
+        };
+        if has_vsock {
+            let b = self.bus.clone();
+            let vm_fd = self.vm_fd;
+            if let Ok(h) = thread::Builder::new().stack_size(256 * 1024).spawn(move || vsock_poller_loop(vm_fd, guest_mem, b)) {
+                handles.push(h);
+            }
+        }
+        for w in blk_workers {
+            if let Ok(h) = thread::Builder::new().stack_size(512 * 1024).spawn(move || virtio_blk::blk_worker_loop(w)) {
+                handles.push(h);
+            }
+        }
+        for id in 0..max_vcpus {
+            let vctx = VcpuCtx {
+                kvm_fd: self.kvm_fd,
+                vm_fd: self.vm_fd,
+                vcpu_id: id,
+                num_vcpus: max_vcpus,
+                nested_kvm,
+                boot_target,
+                is_restore,
+                mmap_size: self.mmap_size,
+                guest_mem,
+                ser: self.ser.clone(),
+                fw_cfg: self.fw_cfg.clone(),
+                bus: self.bus.clone(),
+                sev_snp: false,
+                snp_igvm: None,
+                snp_vcpus_ready: None,
+                snp_launch_done: None,
+            };
+            if let Ok(h) = thread::Builder::new().stack_size(256 * 1024).spawn(move || vcpu_loop(vctx)) {
+                handles.push(h);
+            }
+        }
+        self.state.lock().unwrap().threads.extend(handles);
+        true
+    }
+}
+
+impl ApiHandler for BareHandler {
+    fn save_mmio(&self) {
+        self.bus.lock().unwrap().save_to_snapshot();
+    }
+    fn restore_mmio(&self) {
+        let gm = self.state.lock().unwrap().guest_mem;
+        self.bus.lock().unwrap().restore_from_snapshot(self.vm_fd, gm);
+    }
+    fn add_disk(&self, opts: AddDiskOpts) -> bool {
+        let mut bus = self.bus.lock().unwrap();
+        if bus.spare_disk_slots == 0 {
+            return false;
+        }
+        let slot = bus.alloc_slot();
+        bus.spare_disk_slots -= 1;
+        let spec = DiskSpec {
+            path: opts.path,
+            id: opts.id,
+            serial: opts.serial,
+            readonly: opts.readonly,
+            direct: opts.direct,
+            sparse: opts.sparse,
+            rate_limit: opts.rate_limit,
+            rate_limit_group: None,
+            shared_bw: None,
+            shared_ops: None,
+        };
+        let Ok(blk) = VirtioBlk::open(&spec, slot, kvm::VIRTIO_MMIO_BASE_IRQ + slot) else { return false };
+        let w0 = blk.workers[0].clone();
+        let w1 = blk.workers[1].clone();
+        bus.disks.push(blk);
+        let _ = thread::Builder::new().stack_size(512 * 1024).spawn(move || virtio_blk::blk_worker_loop(w0));
+        let _ = thread::Builder::new().stack_size(512 * 1024).spawn(move || virtio_blk::blk_worker_loop(w1));
+        true
+    }
+    fn resize_disk(&self, id: &str, new_size: u64) -> bool {
+        let mut bus = self.bus.lock().unwrap();
+        for d in &mut bus.disks {
+            if d.id == id {
+                return d.resize_disk(self.vm_fd, new_size);
+            }
+        }
+        false
+    }
+    fn remove_device(&self, id: &str) -> bool {
+        let mut bus = self.bus.lock().unwrap();
+        if let Some(pos) = bus.disks.iter().position(|d| d.id == id) {
+            bus.disks[pos].detach();
+            bus.disks.swap_remove(pos);
+            return true;
+        }
+        false
+    }
+    fn resize_balloon_bytes(&self, bytes: u64) -> bool {
+        let mut bus = self.bus.lock().unwrap();
+        if let Some(b) = &mut bus.balloon {
+            b.set_target_bytes(self.vm_fd, bytes);
+            return true;
+        }
+        false
+    }
+    fn resize_mem(&self, desired_ram: u64) -> bool {
+        let base_sz = self.state.lock().unwrap().guest_mem.size;
+        let mut bus = self.bus.lock().unwrap();
+        if let Some(vm) = &mut bus.vmem {
+            let delta = desired_ram.saturating_sub(base_sz);
+            return vm.set_requested_size(self.vm_fd, delta);
+        }
+        false
+    }
+    fn get_memory_actual_size(&self) -> u64 {
+        let base_sz = self.state.lock().unwrap().guest_mem.size;
+        self.bus.lock().unwrap().memory_actual_size(base_sz)
+    }
+    fn get_counters_json(&self) -> String {
+        self.bus.lock().unwrap().format_counters_json()
+    }
+    fn get_config_json(&self) -> String {
+        let bus = self.bus.lock().unwrap();
+        let cfg = self.cfg.lock().unwrap();
+        build_config_json(&cfg, &bus)
+    }
+    fn guest_mem(&self) -> GuestMem {
+        self.state.lock().unwrap().guest_mem
+    }
+    fn num_vcpus(&self) -> u32 {
+        self.state.lock().unwrap().num_vcpus
+    }
+    fn max_vcpus(&self) -> u32 {
+        self.state.lock().unwrap().max_vcpus
+    }
+    fn vm_create(&self, body: &str) -> bool {
+        let mut cfg = self.cfg.lock().unwrap();
+        apply_config_json(body, &mut cfg);
+        let Some(kpath) = cfg.kernel.clone() else { return false };
+        let mem_size = cfg.memory_mib * 1024 * 1024;
+        let Ok(ram) = sys::mmap(std::ptr::null_mut(), mem_size as usize, sys::PROT_READ | sys::PROT_WRITE, sys::MAP_PRIVATE | sys::MAP_ANONYMOUS, -1, 0) else {
+            return false;
+        };
+        sys::madvise(ram, mem_size as usize, sys::MADV_HUGEPAGE);
+        sys::madvise(ram, mem_size as usize, sys::MADV_DONTDUMP);
+        if kvm::register_guest_memory(self.vm_fd, ram, mem_size, true).is_err() {
+            return false;
+        }
+        if kvm::init_vm_x86(self.vm_fd).is_err() {
+            return false;
+        }
+        let gm = GuestMem { base: ram, size: mem_size };
+        let mut bus = self.bus.lock().unwrap();
+        if bus.populate_from_cfg(&cfg, self.vm_fd, -1, gm).is_err() {
+            return false;
+        }
+        let nv = cfg.vcpus;
+        let mv = cfg.max_vcpus.max(nv);
+        if acpi::write_acpi_tables(gm, nv, mv, bus.total_slots()).is_err() {
+            return false;
+        }
+        let Ok(bt) = pvh::load_pvh_kernel(gm, &kpath, cfg.initramfs.as_deref(), &cfg.cmdline) else {
+            return false;
+        };
+        if !self.apply_landlock_if_enabled(&cfg) {
+            return false;
+        }
+        let mut st = self.state.lock().unwrap();
+        st.guest_mem = gm;
+        st.num_vcpus = nv;
+        st.max_vcpus = mv;
+        st.boot_target = bt;
+        st.nested_kvm = cfg.nested_kvm;
+        true
+    }
+    fn vm_boot(&self) -> bool {
+        self.spawn_workers(false, false)
+    }
+    fn vm_restore(&self, dir: &str, mem_mode: Option<&str>, uffd_sock: Option<&str>, do_resume: bool, do_prefault: bool) -> bool {
+        let mut cfg = self.cfg.lock().unwrap();
+        if let Ok(raw) = std::fs::read_to_string(format!("{}/config.json", dir)) {
+            apply_config_json(&raw, &mut cfg);
+        }
+        let mem_size = cfg.memory_mib * 1024 * 1024;
+        let is_ext_uffd = matches!(mem_mode, Some("ExternalUffd" | "external_uffd"));
+        let ram = if is_ext_uffd {
+            match sys::mmap(std::ptr::null_mut(), mem_size as usize, sys::PROT_READ | sys::PROT_WRITE, sys::MAP_PRIVATE | sys::MAP_ANONYMOUS, -1, 0) {
+                Ok(p) => p,
+                Err(_) => return false,
+            }
+        } else {
+            match snapshot::mmap_memory_cow(&format!("{}/memory-ranges", dir), mem_size, do_prefault) {
+                Ok(p) => p,
+                Err(_) => return false,
+            }
+        };
+        if kvm::register_guest_memory(self.vm_fd, ram, mem_size, false).is_err() {
+            return false;
+        }
+        if kvm::init_vm_x86(self.vm_fd).is_err() {
+            return false;
+        }
+        let gm = GuestMem { base: ram, size: mem_size };
+        if is_ext_uffd {
+            let Some(sock) = uffd_sock else { return false };
+            if uffd::perform_external_handover(sock, ram as u64, mem_size).is_err() {
+                return false;
+            }
+        }
+        let mut bus = self.bus.lock().unwrap();
+        if bus.populate_from_cfg(&cfg, self.vm_fd, -1, gm).is_err() {
+            return false;
+        }
+        let sp_json = format!("{}/state.json", dir);
+        let sp_bin = format!("{}/state.bin", dir);
+        let Ok(nv) = snapshot::load_state_file(&sp_json).or_else(|_| snapshot::load_state_file(&sp_bin)) else { return false };
+        snapshot::apply_vm_state(self.vm_fd);
+        bus.restore_from_snapshot(self.vm_fd, gm);
+        drop(bus);
+        if !self.apply_landlock_if_enabled(&cfg) {
+            return false;
+        }
+        {
+            let mut st = self.state.lock().unwrap();
+            st.guest_mem = gm;
+            st.num_vcpus = nv;
+            st.max_vcpus = cfg.max_vcpus.max(nv);
+            st.nested_kvm = cfg.nested_kvm;
+        }
+        drop(cfg);
+        self.spawn_workers(true, !do_resume)
+    }
+    fn vm_receive_migration(&self, rurl: &str) -> bool {
+        let Ok(rec) = migration::receive_migration_dynamic(self.vm_fd, rurl) else { return false };
+        let mut cfg = self.cfg.lock().unwrap();
+        if !rec.config_json.is_empty() {
+            apply_config_json(&rec.config_json, &mut cfg);
+        }
+        let gm = GuestMem { base: rec.ram, size: rec.ram_size };
+        let mut bus = self.bus.lock().unwrap();
+        if bus.populate_from_cfg(&cfg, self.vm_fd, -1, gm).is_err() {
+            return false;
+        }
+        bus.restore_from_snapshot(self.vm_fd, gm);
+        drop(bus);
+        if !self.apply_landlock_if_enabled(&cfg) {
+            return false;
+        }
+        {
+            let mut st = self.state.lock().unwrap();
+            st.guest_mem = gm;
+            st.num_vcpus = rec.num_vcpus;
+            st.max_vcpus = cfg.max_vcpus.max(rec.num_vcpus);
+            st.nested_kvm = cfg.nested_kvm;
+        }
+        drop(cfg);
+        // Keep target paused until commit_migration_target calls PUT /api/v1/vm.resume
+        self.spawn_workers(true, true)
+    }
+}
+
+fn run_bare_vmm_mode(api_sock: &str, seccomp_enable: bool, landlock_enable: bool) -> io::Result<()> {
+    let kvm_fd = sys::open_path("/dev/kvm", sys::O_RDWR | sys::O_CLOEXEC, 0)?;
+    let vm_fd = sys::ioctl(kvm_fd, kvm::KVM_CREATE_VM, 0)? as RawFd;
+    let mmap_size = sys::ioctl(kvm_fd, kvm::KVM_GET_VCPU_MMAP_SIZE, 0)?;
+    let listen_fd = sys::unix_listen(api_sock, true)?;
+
+    security::apply_process_hardening();
+    if seccomp_enable && !security::apply_seccomp_main() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "seccomp filter failed"));
+    }
+
+    let handler = BareHandler {
+        kvm_fd,
+        vm_fd,
+        mmap_size,
+        landlock_enable,
+        ser: Arc::new(Mutex::new(Serial16550::new(false, 1))),
+        fw_cfg: Arc::new(Mutex::new(FwCfg::default())),
+        bus: Arc::new(Mutex::new(MmioBus::new(4))),
+        cfg: Arc::new(Mutex::new(CliConfig::default())),
+        state: Mutex::new(BareInner {
+            guest_mem: GuestMem { base: std::ptr::null_mut(), size: 0 },
+            num_vcpus: 1,
+            max_vcpus: 1,
+            boot_target: pvh::BootTarget::default(),
+            nested_kvm: false,
+            threads: Vec::new(),
+        }),
+    };
+
+    let ctx = ApiCtx {
+        listen_fd,
+        vm_fd,
+        handler: &handler,
+    };
+    api::api_server_loop(&ctx);
+
+    let threads = std::mem::take(&mut handler.state.lock().unwrap().threads);
+    for th in threads {
+        let _ = th.join();
+    }
+    sys::close_fd(vm_fd);
+    sys::close_fd(kvm_fd);
+    Ok(())
 }
 
 struct VcpuCtx {
@@ -786,7 +1216,7 @@ fn vcpu_loop(ctx: VcpuCtx) {
         let r = sys::ioctl_raw(vcpu_fd, kvm::KVM_RUN, 0);
         if r < 0 {
             let err = -r;
-            if err == 4 /* EINTR */ || err == 11 /* EAGAIN */ {
+            if err == 4 || err == 11 {
                 continue;
             }
             kvm::request_shutdown();
@@ -874,6 +1304,7 @@ fn vcpu_loop(ctx: VcpuCtx) {
 }
 
 fn vsock_poller_loop(vm_fd: RawFd, guest_mem: GuestMem, bus: Arc<Mutex<MmioBus>>) {
+    let _ = security::apply_seccomp_poller_thread();
     let mut pfds = Vec::with_capacity(64);
     while kvm::G_SHUTDOWN.load(Ordering::Acquire) == 0 {
         if kvm::G_PAUSED.load(Ordering::Acquire) != 0 {
@@ -895,8 +1326,17 @@ fn vsock_poller_loop(vm_fd: RawFd, guest_mem: GuestMem, bus: Arc<Mutex<MmioBus>>
                 }
                 let rx_ready = vs.queues[0].peek_avail(guest_mem).is_some();
                 for c in &vs.conns {
-                    if c.fd >= 0 && !c.pending_host_ok && rx_ready && c.peer_credit() > 0 && pfds.len() < 256 {
-                        pfds.push(sys::PollFd { fd: c.fd, events: sys::POLLIN, revents: 0 });
+                    if c.fd >= 0 && pfds.len() < 256 {
+                        let mut ev = 0i16;
+                        if !c.pending_host_ok && rx_ready && c.peer_credit() > 0 {
+                            ev |= sys::POLLIN;
+                        }
+                        if !c.host_write_q.is_empty() {
+                            ev |= sys::POLLOUT;
+                        }
+                        if ev != 0 {
+                            pfds.push(sys::PollFd { fd: c.fd, events: ev, revents: 0 });
+                        }
                     }
                 }
             }
@@ -935,7 +1375,7 @@ fn main() -> io::Result<()> {
                     "wirevm-rs 0.4.0 - Zero-dependency pure-Rust KVM microVM VMM\n\
                      Options: --kernel --initramfs --cmdline --cpus boot=B,max=M[,nested=on] \
                      --memory size=NM[,shared=on|off,hotplug_method=virtio-mem,hotplug_size=NM] \
-                     --disk --rate-limit-group --balloon --vsock --rng --serial --console --api-socket \
+                     --disk --fs --rate-limit-group --balloon --vsock --rng --serial --console --api-socket \
                      --restore source_url=file://DIR,prefault=on|off,memory_restore_mode=copyonwrite|ExternalUffd,uffd_socket=PATH,resume=true|false,ready_fd=FD \
                      --platform sev_snp=on --igvm --host-data --fw-cfg-config --seccomp true --landlock --landlock-rules"
                 );
@@ -997,6 +1437,17 @@ fn main() -> io::Result<()> {
                         shared_bw: None,
                         shared_ops: None,
                     });
+                }
+                i += 2;
+            }
+            "--fs" if i + 1 < args.len() => {
+                let spec = &args[i + 1];
+                if let (Some(tag), Some(sp)) = (parse_kv_str(spec, "tag"), parse_kv_str(spec, "socket")) {
+                    cfg.fs_devs.push(FsSpec {
+                        tag: tag.to_string(),
+                        socket_path: sp.to_string(),
+                    });
+                    cfg.shared_memory = true;
                 }
                 i += 2;
             }
@@ -1133,26 +1584,53 @@ fn main() -> io::Result<()> {
         cfg.hotplug_slots = 0;
     }
 
+    if cfg.kernel.is_none() && cfg.restore_dir.is_none() {
+        if let Some(ap) = cfg.api_socket.as_deref() {
+            return run_bare_vmm_mode(ap, cfg.seccomp_enable, cfg.landlock_enable);
+        }
+        eprintln!("wirevm-rs: specify --kernel, --restore, or --api-socket (use --help for usage)");
+        std::process::exit(2);
+    }
+
     if let Some(rdir) = cfg.restore_dir.clone() {
         if let Ok(raw) = std::fs::read_to_string(format!("{}/config.json", rdir)) {
             apply_config_json(&raw, &mut cfg);
         }
     }
 
-    if cfg.kernel.is_none() && cfg.restore_dir.is_none() {
-        eprintln!("wirevm-rs: specify --kernel or --restore (use --help for usage)");
-        std::process::exit(2);
-    }
-
     let kvm_fd = sys::open_path("/dev/kvm", sys::O_RDWR | sys::O_CLOEXEC, 0)?;
     let vm_type = if cfg.sev_snp { sev_snp::KVM_X86_SNP_VM } else { 0 };
     let vm_fd = sys::ioctl(kvm_fd, kvm::KVM_CREATE_VM, vm_type)? as RawFd;
     let mem_size = cfg.memory_mib * 1024 * 1024;
+    let mut memfd: RawFd = -1;
 
     let ram_ptr = if cfg.external_uffd_socket.is_some() {
         sys::mmap(std::ptr::null_mut(), mem_size as usize, sys::PROT_READ | sys::PROT_WRITE, sys::MAP_PRIVATE | sys::MAP_ANONYMOUS, -1, 0)?
     } else if let Some(rdir) = &cfg.restore_dir {
-        snapshot::mmap_memory_cow(&format!("{}/memory-ranges", rdir), mem_size, cfg.restore_prefault)?
+        let mp = format!("{}/memory-ranges", rdir);
+        if !cfg.shared_memory || cfg.fs_devs.is_empty() {
+            snapshot::mmap_memory_cow(&mp, mem_size, cfg.restore_prefault)?
+        } else {
+            memfd = sys::memfd_create("wirevm-guest-ram")?;
+            sys::ftruncate_fd(memfd, mem_size)?;
+            let p = sys::mmap(std::ptr::null_mut(), mem_size as usize, sys::PROT_READ | sys::PROT_WRITE, sys::MAP_SHARED, memfd, 0)?;
+            let sfd = sys::open_path(&mp, sys::O_RDONLY | sys::O_CLOEXEC, 0)?;
+            let dst = unsafe { std::slice::from_raw_parts_mut(p, mem_size as usize) };
+            let mut off = 0usize;
+            while off < dst.len() {
+                let n = sys::pread_fd(sfd, &mut dst[off..], off as u64)?;
+                if n == 0 {
+                    break;
+                }
+                off += n;
+            }
+            sys::close_fd(sfd);
+            p
+        }
+    } else if cfg.shared_memory {
+        memfd = sys::memfd_create("wirevm-guest-ram")?;
+        sys::ftruncate_fd(memfd, mem_size)?;
+        sys::mmap(std::ptr::null_mut(), mem_size as usize, sys::PROT_READ | sys::PROT_WRITE, sys::MAP_SHARED, memfd, 0)?
     } else {
         let p = sys::mmap(std::ptr::null_mut(), mem_size as usize, sys::PROT_READ | sys::PROT_WRITE, sys::MAP_PRIVATE | sys::MAP_ANONYMOUS, -1, 0)?;
         sys::madvise(p, mem_size as usize, sys::MADV_HUGEPAGE);
@@ -1177,39 +1655,7 @@ fn main() -> io::Result<()> {
     let fw_cfg_dev = Arc::new(Mutex::new(FwCfg::default()));
 
     let mut bus = MmioBus::new(cfg.hotplug_slots);
-    for ds in &cfg.disks {
-        let slot = bus.alloc_slot();
-        bus.disks.push(VirtioBlk::open(ds, slot, kvm::VIRTIO_MMIO_BASE_IRQ + slot)?);
-    }
-    if let Some(rsrc) = &cfg.rng_src {
-        let slot = bus.alloc_slot();
-        bus.rng_slot = slot;
-        bus.rng = Some(VirtioRng::open(rsrc, kvm::VIRTIO_MMIO_BASE_IRQ + slot)?);
-    }
-    if let Some(vs) = &cfg.vsock {
-        let slot = bus.alloc_slot();
-        bus.vsock_slot = slot;
-        bus.vsock = Some(VirtioVsock::new(vs, slot, kvm::VIRTIO_MMIO_BASE_IRQ + slot));
-    }
-    if cfg.balloon_enable {
-        let slot = bus.alloc_slot();
-        bus.balloon_slot = slot;
-        bus.balloon = Some(VirtioBalloon::new(
-            kvm::VIRTIO_MMIO_BASE_IRQ + slot,
-            cfg.balloon_deflate_on_oom,
-            cfg.balloon_free_page_reporting,
-        ));
-    }
-    if cfg.hotplug_mem_mib > 0 {
-        let slot = bus.alloc_slot();
-        bus.vmem_slot = slot;
-        let hp_gpa = if mem_size > kvm::PCI_MMIO_HOLE_START {
-            (kvm::PCI_MMIO_HOLE_END + (mem_size - kvm::PCI_MMIO_HOLE_START) + VirtioMem::BLOCK_SIZE - 1) & !(VirtioMem::BLOCK_SIZE - 1)
-        } else {
-            kvm::PCI_MMIO_HOLE_END
-        };
-        bus.vmem = Some(VirtioMem::new(kvm::VIRTIO_MMIO_BASE_IRQ + slot, vm_fd, 4, hp_gpa, cfg.hotplug_mem_mib * 1024 * 1024)?);
-    }
+    bus.populate_from_cfg(&cfg, vm_fd, memfd, guest_mem)?;
 
     let api_listen_fd = if let Some(ap) = &cfg.api_socket {
         sys::unix_listen(ap, true)?
@@ -1231,12 +1677,8 @@ fn main() -> io::Result<()> {
             uffd::perform_external_handover(usock, ram_ptr as u64, mem_size)?;
         }
         let sp_json = format!("{}/state.json", rdir);
-        let sp = if std::path::Path::new(&sp_json).exists() {
-            sp_json
-        } else {
-            format!("{}/state.bin", rdir)
-        };
-        num_vcpus = snapshot::load_state_file(&sp)?;
+        let sp_bin = format!("{}/state.bin", rdir);
+        num_vcpus = snapshot::load_state_file(&sp_json).or_else(|_| snapshot::load_state_file(&sp_bin))?;
         max_vcpus = max_vcpus.max(num_vcpus);
         snapshot::apply_vm_state(vm_fd);
         bus.restore_from_snapshot(vm_fd, guest_mem);
@@ -1269,13 +1711,14 @@ fn main() -> io::Result<()> {
 
     security::apply_process_hardening();
     if cfg.landlock_enable {
+        let mut ll_rules = cfg.landlock_rules.clone();
         if let Some(vs) = &cfg.vsock {
-            cfg.landlock_rules.push(LandlockRule {
+            ll_rules.push(LandlockRule {
                 path: parent_dir_of(&vs.socket_path),
                 allow_write: true,
             });
         }
-        if !security::apply_landlock(&cfg.landlock_rules) {
+        if !security::apply_landlock(&ll_rules) {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "landlock_restrict_self failed"));
         }
     }
@@ -1308,23 +1751,35 @@ fn main() -> io::Result<()> {
             bus: bus_arc.clone(),
             cfg: cfg_arc.clone(),
         });
-        threads.push(thread::spawn(move || {
-            let ctx = ApiCtx {
-                listen_fd: api_listen_fd,
-                vm_fd,
-                handler: handler.as_ref(),
-            };
-            api::api_server_loop(&ctx);
-        }));
+        threads.push(
+            thread::Builder::new()
+                .stack_size(256 * 1024)
+                .spawn(move || {
+                    let ctx = ApiCtx {
+                        listen_fd: api_listen_fd,
+                        vm_fd,
+                        handler: handler.as_ref(),
+                    };
+                    api::api_server_loop(&ctx);
+                })?,
+        );
     }
 
     if has_vsock {
         let b = bus_arc.clone();
-        threads.push(thread::spawn(move || vsock_poller_loop(vm_fd, guest_mem, b)));
+        threads.push(
+            thread::Builder::new()
+                .stack_size(256 * 1024)
+                .spawn(move || vsock_poller_loop(vm_fd, guest_mem, b))?,
+        );
     }
 
     for w in blk_workers {
-        threads.push(thread::spawn(move || virtio_blk::blk_worker_loop(w)));
+        threads.push(
+            thread::Builder::new()
+                .stack_size(512 * 1024)
+                .spawn(move || virtio_blk::blk_worker_loop(w))?,
+        );
     }
 
     let snp_vcpus_ready = Arc::new(AtomicU32::new(0));
@@ -1349,7 +1804,11 @@ fn main() -> io::Result<()> {
             snp_vcpus_ready: if sev_snp_on { Some(snp_vcpus_ready.clone()) } else { None },
             snp_launch_done: if sev_snp_on { Some(snp_launch_done.clone()) } else { None },
         };
-        threads.push(thread::spawn(move || vcpu_loop(vctx)));
+        threads.push(
+            thread::Builder::new()
+                .stack_size(256 * 1024)
+                .spawn(move || vcpu_loop(vctx))?,
+        );
     }
 
     if sev_snp_on && snp_sev_fd >= 0 {
@@ -1371,7 +1830,11 @@ fn main() -> io::Result<()> {
             snp_vcpus_ready: Some(snp_vcpus_ready.clone()),
             snp_launch_done: Some(snp_launch_done.clone()),
         };
-        threads.push(thread::spawn(move || vcpu_loop(vctx0)));
+        threads.push(
+            thread::Builder::new()
+                .stack_size(256 * 1024)
+                .spawn(move || vcpu_loop(vctx0))?,
+        );
         while snp_vcpus_ready.load(Ordering::Acquire) < max_vcpus && kvm::G_SHUTDOWN.load(Ordering::Acquire) == 0 {
             thread::sleep(Duration::from_micros(100));
         }
@@ -1416,6 +1879,9 @@ fn main() -> io::Result<()> {
     }
     ser.lock().unwrap().flush();
     sys::munmap(ram_ptr, mem_size as usize);
+    if memfd >= 0 {
+        sys::close_fd(memfd);
+    }
     sys::close_fd(vm_fd);
     sys::close_fd(kvm_fd);
     Ok(())

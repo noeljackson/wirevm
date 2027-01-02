@@ -306,8 +306,30 @@ pub fn load_state_from_slice(bytes: &[u8]) -> io::Result<u32> {
 }
 
 pub fn load_state_file(path: &str) -> io::Result<u32> {
-    let bytes = std::fs::read(path)?;
-    load_state_from_slice(&bytes)
+    let fd = sys::open_path(path, sys::O_RDONLY | sys::O_CLOEXEC, 0)?;
+    let fsize = match sys::file_size(fd) {
+        Ok(s) => s as usize,
+        Err(e) => {
+            sys::close_fd(fd);
+            return Err(e);
+        }
+    };
+    if fsize < size_of::<VmStateHeader>() {
+        sys::close_fd(fd);
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "snapshot file too small"));
+    }
+    let ptr = match sys::mmap(std::ptr::null_mut(), fsize, sys::PROT_READ, sys::MAP_PRIVATE, fd, 0) {
+        Ok(p) => p,
+        Err(e) => {
+            sys::close_fd(fd);
+            return Err(e);
+        }
+    };
+    sys::close_fd(fd);
+    let slice = unsafe { std::slice::from_raw_parts(ptr, fsize) };
+    let res = load_state_from_slice(slice);
+    sys::munmap(ptr, fsize);
+    res
 }
 
 pub fn apply_vm_state(vm_fd: RawFd) {
