@@ -12,7 +12,7 @@ use serial::Serial16550;
 use std::collections::HashMap;
 use std::io;
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -29,6 +29,7 @@ struct CliConfig {
     max_vcpus: u32,
     nested_kvm: bool,
     memory_mib: u64,
+    prewarm_mem_mib: u64,
     hotplug_mem_mib: u64,
     shared_memory: bool,
     ready_fd: RawFd,
@@ -67,6 +68,7 @@ impl Default for CliConfig {
             max_vcpus: 1,
             nested_kvm: false,
             memory_mib: 256,
+            prewarm_mem_mib: 0,
             hotplug_mem_mib: 0,
             shared_memory: false,
             ready_fd: -1,
@@ -664,8 +666,7 @@ fn parse_kv_bool(spec: &str, key: &str, default_val: bool) -> bool {
     }
 }
 
-fn parse_kv_size_mib(spec: &str, key: &str) -> Option<u64> {
-    let v = parse_kv_str(spec, key)?;
+fn parse_size_mib_val(v: &str) -> Option<u64> {
     if let Some(s) = v.strip_suffix('M').or_else(|| v.strip_suffix('m')) {
         return s.parse().ok();
     }
@@ -673,6 +674,10 @@ fn parse_kv_size_mib(spec: &str, key: &str) -> Option<u64> {
         return s.parse::<u64>().ok().map(|n| n * 1024);
     }
     v.parse().ok()
+}
+
+fn parse_kv_size_mib(spec: &str, key: &str) -> Option<u64> {
+    parse_size_mib_val(parse_kv_str(spec, key)?)
 }
 
 fn parent_dir_of(path: &str) -> String {
@@ -782,8 +787,21 @@ impl ApiHandler for LiveHandler {
     }
 }
 
+struct PrewarmGate {
+    /// 0 = parked, 1 = run KVM loop, 2 = exit without running
+    state: AtomicU32,
+    mem_base: AtomicU64,
+    mem_size: AtomicU64,
+}
+
 struct BareInner {
     guest_mem: GuestMem,
+    prewarm_ram: *mut u8,
+    prewarm_size: u64,
+    prewarm_vcpu0_fd: RawFd,
+    prewarm_vcpu0_run: *mut u8,
+    prewarm_vcpu0_gate: Option<Arc<PrewarmGate>>,
+    prewarm_vcpu0_used: bool,
     num_vcpus: u32,
     max_vcpus: u32,
     boot_target: pvh::BootTarget,
@@ -791,11 +809,14 @@ struct BareInner {
     threads: Vec<thread::JoinHandle<()>>,
 }
 
+unsafe impl Send for BareInner {}
+
 struct BareHandler {
     kvm_fd: RawFd,
     vm_fd: RawFd,
     mmap_size: usize,
     landlock_enable: bool,
+    landlock_applied: bool,
     ser: Arc<Mutex<Serial16550>>,
     fw_cfg: Arc<Mutex<FwCfg>>,
     bus: Arc<Mutex<MmioBus>>,
@@ -805,7 +826,7 @@ struct BareHandler {
 
 impl BareHandler {
     fn apply_landlock_if_enabled(&self, cfg: &CliConfig) -> bool {
-        if !self.landlock_enable && !cfg.landlock_enable {
+        if self.landlock_applied || (!self.landlock_enable && !cfg.landlock_enable) {
             return true;
         }
         let mut rules = cfg.landlock_rules.clone();
@@ -818,10 +839,37 @@ impl BareHandler {
         security::apply_landlock(&rules)
     }
 
+    fn take_or_drop_prewarm_ram(&self, want_size: u64, allow_reuse: bool) -> Option<*mut u8> {
+        let mut st = self.state.lock().unwrap();
+        if st.prewarm_ram.is_null() {
+            return None;
+        }
+        if allow_reuse && st.prewarm_size == want_size {
+            let p = st.prewarm_ram;
+            st.prewarm_ram = std::ptr::null_mut();
+            st.prewarm_size = 0;
+            return Some(p);
+        }
+        let old_p = st.prewarm_ram;
+        let old_sz = st.prewarm_size;
+        st.prewarm_ram = std::ptr::null_mut();
+        st.prewarm_size = 0;
+        drop(st);
+        kvm::unregister_guest_memory(self.vm_fd, old_sz);
+        sys::munmap(old_p, old_sz as usize);
+        None
+    }
+
     fn spawn_workers(&self, is_restore: bool, start_paused: bool) -> bool {
-        let (guest_mem, num_vcpus, max_vcpus, boot_target, nested_kvm) = {
-            let st = self.state.lock().unwrap();
-            (st.guest_mem, st.num_vcpus, st.max_vcpus, st.boot_target, st.nested_kvm)
+        let (guest_mem, num_vcpus, max_vcpus, boot_target, nested_kvm, pre_v0_fd, pre_v0_run, pre_gate) = {
+            let mut st = self.state.lock().unwrap();
+            let (fd, run, gate) = if !st.prewarm_vcpu0_used && st.prewarm_vcpu0_fd >= 0 {
+                st.prewarm_vcpu0_used = true;
+                (st.prewarm_vcpu0_fd, st.prewarm_vcpu0_run, st.prewarm_vcpu0_gate.clone())
+            } else {
+                (-1, std::ptr::null_mut(), None)
+            };
+            (st.guest_mem, st.num_vcpus, st.max_vcpus, st.boot_target, st.nested_kvm, fd, run, gate)
         };
         kvm::vcpu_signals_init(num_vcpus, max_vcpus);
         if start_paused {
@@ -846,7 +894,54 @@ impl BareHandler {
                 handles.push(h);
             }
         }
-        for id in 0..max_vcpus {
+
+        let mut start_id = 0u32;
+        if pre_v0_fd >= 0 {
+            // Prepare vCPU 0 synchronously right on the pre-created fd (no KVM_CREATE_VCPU / mmap / clone!)
+            if is_restore {
+                if !snapshot::apply_vcpu_state(pre_v0_fd, 0) {
+                    let _ = kvm::setup_cpuid(self.kvm_fd, pre_v0_fd, 0, max_vcpus, nested_kvm);
+                }
+            } else {
+                let _ = kvm::setup_cpuid(self.kvm_fd, pre_v0_fd, 0, max_vcpus, nested_kvm);
+                let _ = pvh::configure_pvh_bsp(pre_v0_fd, boot_target);
+            }
+            if let Some(gate) = pre_gate {
+                gate.mem_base.store(guest_mem.base as u64, Ordering::Release);
+                gate.mem_size.store(guest_mem.size, Ordering::Release);
+                gate.state.store(1, Ordering::Release);
+                sys::futex_wake_all(gate.state.as_ptr());
+                start_id = 1;
+            } else {
+                let vctx = VcpuCtx {
+                    kvm_fd: self.kvm_fd,
+                    vm_fd: self.vm_fd,
+                    vcpu_id: 0,
+                    num_vcpus: max_vcpus,
+                    nested_kvm,
+                    boot_target,
+                    is_restore,
+                    pre_vcpu_fd: pre_v0_fd,
+                    pre_kvm_run: pre_v0_run,
+                    pre_prepared: true,
+                    mmap_size: self.mmap_size,
+                    guest_mem,
+                    ser: self.ser.clone(),
+                    fw_cfg: self.fw_cfg.clone(),
+                    bus: self.bus.clone(),
+                    sev_snp: false,
+                    snp_igvm: None,
+                    snp_vcpus_ready: None,
+                    snp_launch_done: None,
+                };
+                if let Ok(h) = thread::Builder::new().stack_size(256 * 1024).spawn(move || vcpu_loop(vctx)) {
+                    handles.push(h);
+                }
+                start_id = 1;
+            }
+        }
+
+        for id in start_id..max_vcpus {
             let vctx = VcpuCtx {
                 kvm_fd: self.kvm_fd,
                 vm_fd: self.vm_fd,
@@ -855,6 +950,9 @@ impl BareHandler {
                 nested_kvm,
                 boot_target,
                 is_restore,
+                pre_vcpu_fd: -1,
+                pre_kvm_run: std::ptr::null_mut(),
+                pre_prepared: false,
                 mmap_size: self.mmap_size,
                 guest_mem,
                 ser: self.ser.clone(),
@@ -869,7 +967,9 @@ impl BareHandler {
                 handles.push(h);
             }
         }
-        self.state.lock().unwrap().threads.extend(handles);
+        if !handles.is_empty() {
+            self.state.lock().unwrap().threads.extend(handles);
+        }
         true
     }
 }
@@ -970,17 +1070,19 @@ impl ApiHandler for BareHandler {
         apply_config_json(body, &mut cfg);
         let Some(kpath) = cfg.kernel.clone() else { return false };
         let mem_size = cfg.memory_mib * 1024 * 1024;
-        let Ok(ram) = sys::mmap(std::ptr::null_mut(), mem_size as usize, sys::PROT_READ | sys::PROT_WRITE, sys::MAP_PRIVATE | sys::MAP_ANONYMOUS, -1, 0) else {
-            return false;
+        let ram = if let Some(pre) = self.take_or_drop_prewarm_ram(mem_size, true) {
+            pre
+        } else {
+            let Ok(p) = sys::mmap(std::ptr::null_mut(), mem_size as usize, sys::PROT_READ | sys::PROT_WRITE, sys::MAP_PRIVATE | sys::MAP_ANONYMOUS, -1, 0) else {
+                return false;
+            };
+            sys::madvise(p, mem_size as usize, sys::MADV_HUGEPAGE);
+            sys::madvise(p, mem_size as usize, sys::MADV_DONTDUMP);
+            if kvm::register_guest_memory(self.vm_fd, p, mem_size, true).is_err() {
+                return false;
+            }
+            p
         };
-        sys::madvise(ram, mem_size as usize, sys::MADV_HUGEPAGE);
-        sys::madvise(ram, mem_size as usize, sys::MADV_DONTDUMP);
-        if kvm::register_guest_memory(self.vm_fd, ram, mem_size, true).is_err() {
-            return false;
-        }
-        if kvm::init_vm_x86(self.vm_fd).is_err() {
-            return false;
-        }
         let gm = GuestMem { base: ram, size: mem_size };
         let mut bus = self.bus.lock().unwrap();
         if bus.populate_from_cfg(&cfg, self.vm_fd, -1, gm).is_err() {
@@ -1009,61 +1111,14 @@ impl ApiHandler for BareHandler {
         self.spawn_workers(false, false)
     }
     fn vm_restore(&self, dir: &str, mem_mode: Option<&str>, uffd_sock: Option<&str>, do_resume: bool, do_prefault: bool) -> bool {
-        let mut cfg = self.cfg.lock().unwrap();
-        if let Ok(raw) = std::fs::read_to_string(format!("{}/config.json", dir)) {
-            apply_config_json(&raw, &mut cfg);
-        }
-        let mem_size = cfg.memory_mib * 1024 * 1024;
-        let is_ext_uffd = matches!(mem_mode, Some("ExternalUffd" | "external_uffd"));
-        let ram = if is_ext_uffd {
-            match sys::mmap(std::ptr::null_mut(), mem_size as usize, sys::PROT_READ | sys::PROT_WRITE, sys::MAP_PRIVATE | sys::MAP_ANONYMOUS, -1, 0) {
-                Ok(p) => p,
-                Err(_) => return false,
-            }
-        } else {
-            match snapshot::mmap_memory_cow(&format!("{}/memory-ranges", dir), mem_size, do_prefault) {
-                Ok(p) => p,
-                Err(_) => return false,
-            }
-        };
-        if kvm::register_guest_memory(self.vm_fd, ram, mem_size, false).is_err() {
-            return false;
-        }
-        if kvm::init_vm_x86(self.vm_fd).is_err() {
-            return false;
-        }
-        let gm = GuestMem { base: ram, size: mem_size };
-        if is_ext_uffd {
-            let Some(sock) = uffd_sock else { return false };
-            if uffd::perform_external_handover(sock, ram as u64, mem_size).is_err() {
-                return false;
-            }
-        }
-        let mut bus = self.bus.lock().unwrap();
-        if bus.populate_from_cfg(&cfg, self.vm_fd, -1, gm).is_err() {
-            return false;
-        }
-        let sp_json = format!("{}/state.json", dir);
-        let sp_bin = format!("{}/state.bin", dir);
-        let Ok(nv) = snapshot::load_state_file(&sp_json).or_else(|_| snapshot::load_state_file(&sp_bin)) else { return false };
-        snapshot::apply_vm_state(self.vm_fd);
-        bus.restore_from_snapshot(self.vm_fd, gm);
-        drop(bus);
-        if !self.apply_landlock_if_enabled(&cfg) {
-            return false;
-        }
-        {
-            let mut st = self.state.lock().unwrap();
-            st.guest_mem = gm;
-            st.num_vcpus = nv;
-            st.max_vcpus = cfg.max_vcpus.max(nv);
-            st.nested_kvm = cfg.nested_kvm;
-        }
-        drop(cfg);
-        self.spawn_workers(true, !do_resume)
+        self.do_vm_restore(dir, mem_mode, uffd_sock, do_resume, do_prefault, false)
+    }
+    fn vm_restore_fast(&self, dir: &str, do_resume: bool, do_prefault: bool, skip_config: bool) -> bool {
+        self.do_vm_restore(dir, None, None, do_resume, do_prefault, skip_config)
     }
     fn vm_receive_migration(&self, rurl: &str) -> bool {
-        let Ok(rec) = migration::receive_migration_dynamic(self.vm_fd, rurl) else { return false };
+        let _ = self.take_or_drop_prewarm_ram(0, false);
+        let Ok(rec) = migration::receive_migration_dynamic(self.vm_fd, rurl, true) else { return false };
         let mut cfg = self.cfg.lock().unwrap();
         if !rec.config_json.is_empty() {
             apply_config_json(&rec.config_json, &mut cfg);
@@ -1091,33 +1146,184 @@ impl ApiHandler for BareHandler {
     }
 }
 
-fn run_bare_vmm_mode(api_sock: &str, seccomp_enable: bool, landlock_enable: bool) -> io::Result<()> {
+impl BareHandler {
+    fn do_vm_restore(&self, dir: &str, mem_mode: Option<&str>, uffd_sock: Option<&str>, do_resume: bool, do_prefault: bool, skip_config: bool) -> bool {
+        let mut cfg = self.cfg.lock().unwrap();
+        if !skip_config {
+            if let Ok(raw) = std::fs::read_to_string(format!("{}/config.json", dir)) {
+                apply_config_json(&raw, &mut cfg);
+            }
+        }
+        let mem_size = cfg.memory_mib * 1024 * 1024;
+        let is_ext_uffd = matches!(mem_mode, Some("ExternalUffd" | "external_uffd"));
+        let ram = if is_ext_uffd {
+            let _ = self.take_or_drop_prewarm_ram(0, false);
+            match sys::mmap(std::ptr::null_mut(), mem_size as usize, sys::PROT_READ | sys::PROT_WRITE, sys::MAP_PRIVATE | sys::MAP_ANONYMOUS, -1, 0) {
+                Ok(p) => {
+                    if kvm::register_guest_memory(self.vm_fd, p, mem_size, false).is_err() {
+                        return false;
+                    }
+                    p
+                }
+                Err(_) => return false,
+            }
+        } else if let Some(pre) = self.take_or_drop_prewarm_ram(mem_size, true) {
+            // Fast path: MAP_FIXED CoW directly into pre-registered KVM memslot (zero synchronize_srcu!)
+            match snapshot::mmap_memory_cow_at(pre, &format!("{}/memory-ranges", dir), mem_size, do_prefault) {
+                Ok(p) => p,
+                Err(_) => return false,
+            }
+        } else {
+            match snapshot::mmap_memory_cow(&format!("{}/memory-ranges", dir), mem_size, do_prefault) {
+                Ok(p) => {
+                    if kvm::register_guest_memory(self.vm_fd, p, mem_size, false).is_err() {
+                        return false;
+                    }
+                    p
+                }
+                Err(_) => return false,
+            }
+        };
+        let gm = GuestMem { base: ram, size: mem_size };
+        if is_ext_uffd {
+            let Some(sock) = uffd_sock else { return false };
+            if uffd::perform_external_handover(sock, ram as u64, mem_size).is_err() {
+                return false;
+            }
+        }
+        let mut bus = self.bus.lock().unwrap();
+        if !skip_config && bus.populate_from_cfg(&cfg, self.vm_fd, -1, gm).is_err() {
+            return false;
+        }
+        let sp_json = format!("{}/state.json", dir);
+        let sp_bin = format!("{}/state.bin", dir);
+        let Ok(nv) = snapshot::load_state_file(&sp_json).or_else(|_| snapshot::load_state_file(&sp_bin)) else { return false };
+        snapshot::apply_vm_state(self.vm_fd);
+        bus.restore_from_snapshot(self.vm_fd, gm);
+        drop(bus);
+        if !self.apply_landlock_if_enabled(&cfg) {
+            return false;
+        }
+        {
+            let mut st = self.state.lock().unwrap();
+            st.guest_mem = gm;
+            st.num_vcpus = nv;
+            st.max_vcpus = cfg.max_vcpus.max(nv);
+            st.nested_kvm = cfg.nested_kvm;
+        }
+        drop(cfg);
+        self.spawn_workers(true, !do_resume)
+    }
+}
+
+fn run_bare_vmm_mode(api_sock: &str, cfg: CliConfig) -> io::Result<()> {
     let kvm_fd = sys::open_path("/dev/kvm", sys::O_RDWR | sys::O_CLOEXEC, 0)?;
     let vm_fd = sys::ioctl(kvm_fd, kvm::KVM_CREATE_VM, 0)? as RawFd;
     let mmap_size = sys::ioctl(kvm_fd, kvm::KVM_GET_VCPU_MMAP_SIZE, 0)?;
+
+    // Pre-initialize IRQCHIP + PIT2 + TSS/Identity map + signal handlers + snap buffer BEFORE listening
+    // so vm.restore/vm.create never pays synchronize_srcu(), rt_sigaction, or heap allocs on the hot path.
+    kvm::init_vm_x86(vm_fd)?;
+    kvm::install_signals_once();
+    snapshot::prewarm_snap_capacity(cfg.max_vcpus.max(4) as usize);
+
+    // If --prewarm-memory (or --memory) was passed, pre-register a zero-RSS placeholder memslot
+    // so vm.restore swaps in snapshot RAM via MAP_FIXED in ~15 us with zero KVM_SET_USER_MEMORY_REGION.
+    let mut prewarm_ram = std::ptr::null_mut();
+    let mut prewarm_size = 0u64;
+    if cfg.prewarm_mem_mib > 0 {
+        let sz = cfg.prewarm_mem_mib * 1024 * 1024;
+        let p = sys::mmap(std::ptr::null_mut(), sz as usize, sys::PROT_READ | sys::PROT_WRITE, sys::MAP_PRIVATE | sys::MAP_ANONYMOUS, -1, 0)?;
+        sys::madvise(p, sz as usize, sys::MADV_DONTDUMP);
+        kvm::register_guest_memory(vm_fd, p, sz, false)?;
+        prewarm_ram = p;
+        prewarm_size = sz;
+    }
+
+    // Pre-create vCPU 0 fd + kvm_run mmap before accepting connections.
+    let pre_vcpu0_fd = sys::ioctl(vm_fd, kvm::KVM_CREATE_VCPU, 0)? as RawFd;
+    let pre_vcpu0_run = sys::mmap(std::ptr::null_mut(), mmap_size, sys::PROT_READ | sys::PROT_WRITE, sys::MAP_SHARED, pre_vcpu0_fd, 0)?;
+
     let listen_fd = sys::unix_listen(api_sock, true)?;
 
     security::apply_process_hardening();
-    if seccomp_enable && !security::apply_seccomp_main() {
+    let mut landlock_applied = false;
+    if cfg.landlock_enable && !cfg.landlock_rules.is_empty() {
+        if !security::apply_landlock(&cfg.landlock_rules) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "landlock_restrict_self failed"));
+        }
+        landlock_applied = true;
+    }
+    if cfg.seccomp_enable && !security::apply_seccomp_main() {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "seccomp filter failed"));
     }
 
+    let ser = Arc::new(Mutex::new(Serial16550::new(false, 1)));
+    let fw_cfg = Arc::new(Mutex::new(FwCfg::default()));
+    let bus = Arc::new(Mutex::new(MmioBus::new(4)));
+    let mut threads = Vec::new();
+    let pre_gate = if !cfg.landlock_enable || landlock_applied {
+        let gate = Arc::new(PrewarmGate {
+            state: AtomicU32::new(0),
+            mem_base: AtomicU64::new(0),
+            mem_size: AtomicU64::new(0),
+        });
+        let g2 = gate.clone();
+        let ser2 = ser.clone();
+        let fc2 = fw_cfg.clone();
+        let bus2 = bus.clone();
+        let run_addr = pre_vcpu0_run as usize;
+        threads.push(thread::Builder::new().stack_size(256 * 1024).spawn(move || {
+            kvm::vcpu_register_self(0, pre_vcpu0_fd);
+            let _ = security::apply_seccomp_vcpu_thread();
+            while g2.state.load(Ordering::Acquire) == 0 && kvm::G_SHUTDOWN.load(Ordering::Acquire) == 0 {
+                sys::futex_wait(g2.state.as_ptr(), 0, Some(50_000_000));
+            }
+            if g2.state.load(Ordering::Acquire) != 1 || kvm::G_SHUTDOWN.load(Ordering::Acquire) != 0 {
+                sys::munmap(run_addr as *mut u8, mmap_size);
+                sys::close_fd(pre_vcpu0_fd);
+                return;
+            }
+            kvm::vcpu_register_self(0, pre_vcpu0_fd);
+            let gm = GuestMem {
+                base: g2.mem_base.load(Ordering::Acquire) as *mut u8,
+                size: g2.mem_size.load(Ordering::Acquire),
+            };
+            vcpu_run_loop(vm_fd, pre_vcpu0_fd, run_addr as *mut u8, mmap_size, gm, ser2, fc2, bus2);
+        })?);
+        Some(gate)
+    } else {
+        None
+    };
+
+    let mut init_cfg = cfg;
+    if prewarm_size > 0 {
+        init_cfg.memory_mib = prewarm_size / (1024 * 1024);
+    }
+    let landlock_enable = init_cfg.landlock_enable;
     let handler = BareHandler {
         kvm_fd,
         vm_fd,
         mmap_size,
         landlock_enable,
-        ser: Arc::new(Mutex::new(Serial16550::new(false, 1))),
-        fw_cfg: Arc::new(Mutex::new(FwCfg::default())),
-        bus: Arc::new(Mutex::new(MmioBus::new(4))),
-        cfg: Arc::new(Mutex::new(CliConfig::default())),
+        landlock_applied,
+        ser,
+        fw_cfg,
+        bus,
+        cfg: Arc::new(Mutex::new(init_cfg)),
         state: Mutex::new(BareInner {
             guest_mem: GuestMem { base: std::ptr::null_mut(), size: 0 },
+            prewarm_ram,
+            prewarm_size,
+            prewarm_vcpu0_fd: pre_vcpu0_fd,
+            prewarm_vcpu0_run: pre_vcpu0_run,
+            prewarm_vcpu0_gate: pre_gate,
+            prewarm_vcpu0_used: false,
             num_vcpus: 1,
             max_vcpus: 1,
             boot_target: pvh::BootTarget::default(),
             nested_kvm: false,
-            threads: Vec::new(),
+            threads,
         }),
     };
 
@@ -1128,9 +1334,27 @@ fn run_bare_vmm_mode(api_sock: &str, seccomp_enable: bool, landlock_enable: bool
     };
     api::api_server_loop(&ctx);
 
+    {
+        let st = handler.state.lock().unwrap();
+        if let Some(g) = &st.prewarm_vcpu0_gate {
+            if g.state.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                sys::futex_wake_all(g.state.as_ptr());
+            }
+        }
+    }
     let threads = std::mem::take(&mut handler.state.lock().unwrap().threads);
     for th in threads {
         let _ = th.join();
+    }
+    {
+        let st = handler.state.lock().unwrap();
+        if !st.prewarm_vcpu0_used && st.prewarm_vcpu0_gate.is_none() && st.prewarm_vcpu0_fd >= 0 {
+            sys::munmap(st.prewarm_vcpu0_run, mmap_size);
+            sys::close_fd(st.prewarm_vcpu0_fd);
+        }
+        if !st.prewarm_ram.is_null() {
+            sys::munmap(st.prewarm_ram, st.prewarm_size as usize);
+        }
     }
     sys::close_fd(vm_fd);
     sys::close_fd(kvm_fd);
@@ -1145,6 +1369,9 @@ struct VcpuCtx {
     nested_kvm: bool,
     boot_target: pvh::BootTarget,
     is_restore: bool,
+    pre_vcpu_fd: RawFd,
+    pre_kvm_run: *mut u8,
+    pre_prepared: bool,
     mmap_size: usize,
     guest_mem: GuestMem,
     ser: Arc<Mutex<Serial16550>>,
@@ -1156,48 +1383,72 @@ struct VcpuCtx {
     snp_launch_done: Option<Arc<AtomicU32>>,
 }
 
+unsafe impl Send for VcpuCtx {}
+
 fn vcpu_loop(ctx: VcpuCtx) {
-    let Ok(vcpu_fd_u) = sys::ioctl(ctx.vm_fd, kvm::KVM_CREATE_VCPU, ctx.vcpu_id as usize) else {
-        kvm::request_shutdown();
-        return;
+    let vcpu_fd = if ctx.pre_vcpu_fd >= 0 {
+        ctx.pre_vcpu_fd
+    } else {
+        match sys::ioctl(ctx.vm_fd, kvm::KVM_CREATE_VCPU, ctx.vcpu_id as usize) {
+            Ok(fd) => fd as RawFd,
+            Err(_) => {
+                kvm::request_shutdown();
+                return;
+            }
+        }
     };
-    let vcpu_fd = vcpu_fd_u as RawFd;
     kvm::vcpu_register_self(ctx.vcpu_id, vcpu_fd);
 
-    if kvm::setup_cpuid(ctx.kvm_fd, vcpu_fd, ctx.vcpu_id, ctx.num_vcpus, ctx.nested_kvm).is_err() {
-        sys::close_fd(vcpu_fd);
-        kvm::request_shutdown();
-        return;
-    }
-
-    if ctx.is_restore {
-        snapshot::apply_vcpu_state(vcpu_fd, ctx.vcpu_id);
-    } else if ctx.sev_snp {
-        if ctx.vcpu_id == 0 {
-            if let Some(ig) = &ctx.snp_igvm {
-                sev_snp::apply_vp_context(vcpu_fd, ig);
+    if !ctx.pre_prepared {
+        if ctx.is_restore {
+            if !snapshot::apply_vcpu_state(vcpu_fd, ctx.vcpu_id) {
+                if kvm::setup_cpuid(ctx.kvm_fd, vcpu_fd, ctx.vcpu_id, ctx.num_vcpus, ctx.nested_kvm).is_err() {
+                    sys::close_fd(vcpu_fd);
+                    kvm::request_shutdown();
+                    return;
+                }
+            }
+        } else {
+            if kvm::setup_cpuid(ctx.kvm_fd, vcpu_fd, ctx.vcpu_id, ctx.num_vcpus, ctx.nested_kvm).is_err() {
+                sys::close_fd(vcpu_fd);
+                kvm::request_shutdown();
+                return;
+            }
+            if ctx.sev_snp {
+                if ctx.vcpu_id == 0 {
+                    if let Some(ig) = &ctx.snp_igvm {
+                        sev_snp::apply_vp_context(vcpu_fd, ig);
+                    }
+                }
+                if let Some(rdy) = &ctx.snp_vcpus_ready {
+                    rdy.fetch_add(1, Ordering::AcqRel);
+                }
+                if let Some(done) = &ctx.snp_launch_done {
+                    while done.load(Ordering::Acquire) == 0 && kvm::G_SHUTDOWN.load(Ordering::Acquire) == 0 {
+                        thread::sleep(Duration::from_micros(100));
+                    }
+                }
+            } else if ctx.vcpu_id == 0 {
+                if pvh::configure_pvh_bsp(vcpu_fd, ctx.boot_target).is_err() {
+                    sys::close_fd(vcpu_fd);
+                    kvm::request_shutdown();
+                    return;
+                }
             }
         }
-        if let Some(rdy) = &ctx.snp_vcpus_ready {
-            rdy.fetch_add(1, Ordering::AcqRel);
-        }
-        if let Some(done) = &ctx.snp_launch_done {
-            while done.load(Ordering::Acquire) == 0 && kvm::G_SHUTDOWN.load(Ordering::Acquire) == 0 {
-                thread::sleep(Duration::from_micros(100));
-            }
-        }
-    } else if ctx.vcpu_id == 0 {
-        if pvh::configure_pvh_bsp(vcpu_fd, ctx.boot_target).is_err() {
-            sys::close_fd(vcpu_fd);
-            kvm::request_shutdown();
-            return;
-        }
     }
 
-    let Ok(kvm_run) = sys::mmap(std::ptr::null_mut(), ctx.mmap_size, sys::PROT_READ | sys::PROT_WRITE, sys::MAP_SHARED, vcpu_fd, 0) else {
-        sys::close_fd(vcpu_fd);
-        kvm::request_shutdown();
-        return;
+    let kvm_run = if !ctx.pre_kvm_run.is_null() {
+        ctx.pre_kvm_run
+    } else {
+        match sys::mmap(std::ptr::null_mut(), ctx.mmap_size, sys::PROT_READ | sys::PROT_WRITE, sys::MAP_SHARED, vcpu_fd, 0) {
+            Ok(p) => p,
+            Err(_) => {
+                sys::close_fd(vcpu_fd);
+                kvm::request_shutdown();
+                return;
+            }
+        }
     };
 
     if !kvm::vcpu_wait_online(ctx.vcpu_id) {
@@ -1206,8 +1457,20 @@ fn vcpu_loop(ctx: VcpuCtx) {
         return;
     }
     let _ = security::apply_seccomp_vcpu_thread();
+    vcpu_run_loop(ctx.vm_fd, vcpu_fd, kvm_run, ctx.mmap_size, ctx.guest_mem, ctx.ser, ctx.fw_cfg, ctx.bus);
+}
 
-    let run_slice = unsafe { std::slice::from_raw_parts_mut(kvm_run, ctx.mmap_size) };
+fn vcpu_run_loop(
+    vm_fd: RawFd,
+    vcpu_fd: RawFd,
+    kvm_run: *mut u8,
+    mmap_size: usize,
+    guest_mem: GuestMem,
+    ser: Arc<Mutex<Serial16550>>,
+    fw_cfg: Arc<Mutex<FwCfg>>,
+    bus: Arc<Mutex<MmioBus>>,
+) {
+    let run_slice = unsafe { std::slice::from_raw_parts_mut(kvm_run, mmap_size) };
     while kvm::G_SHUTDOWN.load(Ordering::Acquire) == 0 {
         if kvm::G_PAUSED.load(Ordering::Acquire) != 0 {
             kvm::vcpu_enter_pause_barrier();
@@ -1233,23 +1496,23 @@ fn vcpu_loop(ctx: VcpuCtx) {
                 let count = u32::from_le_bytes(run_slice[36..40].try_into().unwrap()) as usize;
                 let doff = u64::from_le_bytes(run_slice[40..48].try_into().unwrap()) as usize;
                 if port >= serial::COM1_BASE && port < serial::COM1_BASE + 8 {
-                    let mut ser = ctx.ser.lock().unwrap();
+                    let mut ser = ser.lock().unwrap();
                     for ci in 0..count {
                         let pos = doff + ci * size;
                         if dir == kvm::KVM_EXIT_IO_OUT {
-                            ser.pio_out(ctx.vm_fd, port, run_slice[pos]);
+                            ser.pio_out(vm_fd, port, run_slice[pos]);
                         } else {
                             run_slice[pos] = ser.pio_in(port);
                         }
                     }
                 } else if port >= fw_cfg::FW_CFG_PORT_SEL && port <= fw_cfg::FW_CFG_PORT_DMA_LO + 3 {
-                    let mut fc = ctx.fw_cfg.lock().unwrap();
+                    let mut fc = fw_cfg.lock().unwrap();
                     if dir == kvm::KVM_EXIT_IO_OUT {
                         let mut v = 0u32;
                         for j in 0..size.min(4) {
                             v |= (run_slice[doff + j] as u32) << (j * 8);
                         }
-                        fc.pio_out(ctx.guest_mem, port, size as u8, v);
+                        fc.pio_out(guest_mem, port, size as u8, v);
                     } else {
                         let v = fc.pio_in(port, size as u8);
                         for j in 0..size.min(4) {
@@ -1272,10 +1535,10 @@ fn vcpu_loop(ctx: VcpuCtx) {
                 let phys_addr = u64::from_le_bytes(run_slice[32..40].try_into().unwrap());
                 let mlen = u32::from_le_bytes(run_slice[48..52].try_into().unwrap()) as u64;
                 let is_write = run_slice[52] != 0;
-                let mut bus = ctx.bus.lock().unwrap();
+                let mut bus = bus.lock().unwrap();
                 if is_write {
                     let val = u32::from_le_bytes(run_slice[40..44].try_into().unwrap());
-                    bus.handle_write(ctx.vm_fd, ctx.guest_mem, phys_addr, val);
+                    bus.handle_write(vm_fd, guest_mem, phys_addr, val);
                 } else {
                     let v = bus.handle_read(phys_addr, mlen).unwrap_or(u64::MAX);
                     for j in 0..mlen.min(8) as usize {
@@ -1287,7 +1550,7 @@ fn vcpu_loop(ctx: VcpuCtx) {
                 let flags = u64::from_le_bytes(run_slice[32..40].try_into().unwrap());
                 let gpa = u64::from_le_bytes(run_slice[40..48].try_into().unwrap());
                 let fsize = u64::from_le_bytes(run_slice[48..56].try_into().unwrap());
-                if sev_snp::set_memory_private(ctx.vm_fd, gpa, fsize, (flags & sev_snp::KVM_MEMORY_ATTRIBUTE_PRIVATE) != 0).is_err() {
+                if sev_snp::set_memory_private(vm_fd, gpa, fsize, (flags & sev_snp::KVM_MEMORY_ATTRIBUTE_PRIVATE) != 0).is_err() {
                     kvm::request_shutdown();
                     break;
                 }
@@ -1299,7 +1562,7 @@ fn vcpu_loop(ctx: VcpuCtx) {
         }
     }
 
-    sys::munmap(kvm_run, ctx.mmap_size);
+    sys::munmap(kvm_run, mmap_size);
     sys::close_fd(vcpu_fd);
 }
 
@@ -1406,10 +1669,16 @@ fn main() -> io::Result<()> {
             "--memory" if i + 1 < args.len() => {
                 let spec = &args[i + 1];
                 cfg.memory_mib = parse_kv_size_mib(spec, "size").or_else(|| spec.parse().ok()).unwrap_or(256);
+                cfg.prewarm_mem_mib = cfg.memory_mib;
                 cfg.shared_memory = parse_kv_bool(spec, "shared", false);
                 if parse_kv_str(spec, "hotplug_method") == Some("virtio-mem") {
                     cfg.hotplug_mem_mib = parse_kv_size_mib(spec, "hotplug_size").unwrap_or(0);
                 }
+                i += 2;
+            }
+            "--prewarm-memory" if i + 1 < args.len() => {
+                let spec = &args[i + 1];
+                cfg.prewarm_mem_mib = parse_kv_size_mib(spec, "size").or_else(|| parse_size_mib_val(spec)).unwrap_or(256);
                 i += 2;
             }
             "--disk" if i + 1 < args.len() => {
@@ -1585,8 +1854,8 @@ fn main() -> io::Result<()> {
     }
 
     if cfg.kernel.is_none() && cfg.restore_dir.is_none() {
-        if let Some(ap) = cfg.api_socket.as_deref() {
-            return run_bare_vmm_mode(ap, cfg.seccomp_enable, cfg.landlock_enable);
+        if let Some(ap) = cfg.api_socket.clone() {
+            return run_bare_vmm_mode(&ap, cfg);
         }
         eprintln!("wirevm-rs: specify --kernel, --restore, or --api-socket (use --help for usage)");
         std::process::exit(2);
@@ -1794,6 +2063,9 @@ fn main() -> io::Result<()> {
             nested_kvm,
             boot_target,
             is_restore,
+            pre_vcpu_fd: -1,
+            pre_kvm_run: std::ptr::null_mut(),
+            pre_prepared: false,
             mmap_size,
             guest_mem,
             ser: ser.clone(),
@@ -1820,6 +2092,9 @@ fn main() -> io::Result<()> {
             nested_kvm,
             boot_target,
             is_restore,
+            pre_vcpu_fd: -1,
+            pre_kvm_run: std::ptr::null_mut(),
+            pre_prepared: false,
             mmap_size,
             guest_mem,
             ser: ser.clone(),
@@ -1857,6 +2132,9 @@ fn main() -> io::Result<()> {
             nested_kvm,
             boot_target,
             is_restore,
+            pre_vcpu_fd: -1,
+            pre_kvm_run: std::ptr::null_mut(),
+            pre_prepared: false,
             mmap_size,
             guest_mem,
             ser: ser.clone(),

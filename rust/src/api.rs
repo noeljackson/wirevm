@@ -40,6 +40,9 @@ pub trait ApiHandler: Send + Sync {
     fn vm_restore(&self, _dir: &str, _mem_mode: Option<&str>, _uffd_sock: Option<&str>, _do_resume: bool, _do_prefault: bool) -> bool {
         false
     }
+    fn vm_restore_fast(&self, dir: &str, do_resume: bool, do_prefault: bool, _skip_config: bool) -> bool {
+        self.vm_restore(dir, None, None, do_resume, do_prefault)
+    }
     fn vm_receive_migration(&self, _rurl: &str) -> bool {
         false
     }
@@ -418,12 +421,45 @@ pub fn api_server_loop(ctx: &ApiCtx) {
                     Ok(0) => drop_client = true,
                     Ok(n) => {
                         clients[i].buf.extend_from_slice(&tmp[..n]);
-                        while let Some(rlen) = clients[i].ready_request_len() {
-                            let req = clients[i].buf[..rlen].to_vec();
-                            let keep = dispatch_request(clients[i].fd, &req, ctx);
-                            clients[i].buf.drain(..rlen);
-                            if !keep || kvm::G_SHUTDOWN.load(Ordering::Acquire) != 0 {
-                                drop_client = true;
+                        loop {
+                            // Fast binary restore wire frame: "WRF1" + flags(u8) + rsv(u8) + len(u16 LE) + path
+                            if clients[i].buf.len() >= 4 && &clients[i].buf[..4] == b"WRF1" {
+                                if clients[i].buf.len() < 8 {
+                                    break;
+                                }
+                                let flags = clients[i].buf[4];
+                                let plen = u16::from_le_bytes([clients[i].buf[6], clients[i].buf[7]]) as usize;
+                                let total = 8 + plen;
+                                if clients[i].buf.len() < total {
+                                    break;
+                                }
+                                let ok = match std::str::from_utf8(&clients[i].buf[8..total]) {
+                                    Ok(dir) => ctx.handler.vm_restore_fast(
+                                        dir,
+                                        (flags & 1) != 0,
+                                        (flags & 2) != 0,
+                                        (flags & 4) != 0,
+                                    ),
+                                    Err(_) => false,
+                                };
+                                let ack = [if ok { 0u8 } else { 1u8 }];
+                                write_all(clients[i].fd, &ack);
+                                clients[i].buf.drain(..total);
+                                if kvm::G_SHUTDOWN.load(Ordering::Acquire) != 0 {
+                                    drop_client = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                            if let Some(rlen) = clients[i].ready_request_len() {
+                                let req = clients[i].buf[..rlen].to_vec();
+                                let keep = dispatch_request(clients[i].fd, &req, ctx);
+                                clients[i].buf.drain(..rlen);
+                                if !keep || kvm::G_SHUTDOWN.load(Ordering::Acquire) != 0 {
+                                    drop_client = true;
+                                    break;
+                                }
+                            } else {
                                 break;
                             }
                         }

@@ -253,7 +253,7 @@ pub struct ReceivedMigration {
     pub config_json: String,
 }
 
-pub fn receive_migration_dynamic(vm_fd: RawFd, listen_url: &str) -> io::Result<ReceivedMigration> {
+pub fn receive_migration_dynamic(vm_fd: RawFd, listen_url: &str, irqchip_ready: bool) -> io::Result<ReceivedMigration> {
     let mut stream = accept_url(listen_url)?;
     let mut mhdr_b = [0u8; size_of::<MigHeader>()];
     stream.read_exact_bytes(&mut mhdr_b)?;
@@ -273,7 +273,9 @@ pub fn receive_migration_dynamic(vm_fd: RawFd, listen_url: &str) -> io::Result<R
     sys::madvise(ram, mhdr.ram_size as usize, sys::MADV_HUGEPAGE);
     sys::madvise(ram, mhdr.ram_size as usize, sys::MADV_DONTDUMP);
     kvm::register_guest_memory(vm_fd, ram, mhdr.ram_size, true)?;
-    kvm::init_vm_x86(vm_fd)?;
+    if !irqchip_ready {
+        kvm::init_vm_x86(vm_fd)?;
+    }
 
     let mut config_json = String::new();
     loop {

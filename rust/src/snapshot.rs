@@ -287,26 +287,57 @@ pub fn load_state_from_slice(bytes: &[u8]) -> io::Result<u32> {
     if bytes.len() < expected {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated ZHV5 vcpus"));
     }
-    let mut vcpus = Vec::with_capacity(n);
+    let mut g = G_SNAP.lock().unwrap();
+    g.slots = hdr.slots;
+    g.balloon = hdr.balloon;
+    g.vmem = hdr.vmem;
+    g.loaded_hdr = Some(hdr);
+    g.loaded_vcpus.clear();
+    let cap = g.loaded_vcpus.capacity();
+    if cap < n {
+        g.loaded_vcpus.reserve(n - cap);
+    }
     for i in 0..n {
         let off = size_of::<VmStateHeader>() + i * size_of::<VcpuSnapshot>();
         let mut vs = VcpuSnapshot::default();
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr().add(off), &mut vs as *mut _ as *mut u8, size_of::<VcpuSnapshot>());
         }
-        vcpus.push(vs);
+        g.loaded_vcpus.push(vs);
     }
-    let mut g = G_SNAP.lock().unwrap();
-    g.slots = hdr.slots;
-    g.balloon = hdr.balloon;
-    g.vmem = hdr.vmem;
-    g.loaded_hdr = Some(hdr);
-    g.loaded_vcpus = vcpus;
     Ok(hdr.num_vcpus)
+}
+
+pub fn prewarm_snap_capacity(vcpus: usize) {
+    let mut g = G_SNAP.lock().unwrap();
+    let cap = g.loaded_vcpus.capacity();
+    if cap < vcpus {
+        g.loaded_vcpus.reserve(vcpus - cap);
+    }
 }
 
 pub fn load_state_file(path: &str) -> io::Result<u32> {
     let fd = sys::open_path(path, sys::O_RDONLY | sys::O_CLOEXEC, 0)?;
+    // Fast path: 1-3 vCPU snapshots fit in a single stack read (3 syscalls total: openat + read + close).
+    let mut stack_buf = [0u8; 65536];
+    let mut total = 0usize;
+    loop {
+        if total == stack_buf.len() {
+            break;
+        }
+        match sys::read_fd(fd, &mut stack_buf[total..]) {
+            Ok(0) => {
+                sys::close_fd(fd);
+                return load_state_from_slice(&stack_buf[..total]);
+            }
+            Ok(n) => total += n,
+            Err(e) => {
+                sys::close_fd(fd);
+                return Err(e);
+            }
+        }
+    }
+    // Larger snapshot (>64 KiB, >3 vCPUs): fall back to mmap.
     let fsize = match sys::file_size(fd) {
         Ok(s) => s as usize,
         Err(e) => {
@@ -345,16 +376,19 @@ pub fn apply_vm_state(vm_fd: RawFd) {
     }
 }
 
-pub fn apply_vcpu_state(vcpu_fd: RawFd, vcpu_id: u32) {
+pub fn apply_vcpu_state(vcpu_fd: RawFd, vcpu_id: u32) -> bool {
     let vs = {
         let g = G_SNAP.lock().unwrap();
         match g.loaded_vcpus.get(vcpu_id as usize) {
             Some(v) => *v,
-            None => return,
+            None => return false,
         }
     };
+    let mut cpuid_applied = false;
     if vs.has_cpuid != 0 && vs.cpuid.nent > 0 && vs.cpuid.nent <= 256 {
-        let _ = sys::ioctl_raw(vcpu_fd, kvm::KVM_SET_CPUID2, &vs.cpuid as *const _ as usize);
+        if sys::ioctl_raw(vcpu_fd, kvm::KVM_SET_CPUID2, &vs.cpuid as *const _ as usize) == 0 {
+            cpuid_applied = true;
+        }
     }
     if vs.tsc_khz > 0 {
         let _ = sys::ioctl_raw(vcpu_fd, kvm::KVM_SET_TSC_KHZ, vs.tsc_khz as usize);
@@ -380,6 +414,7 @@ pub fn apply_vcpu_state(vcpu_fd: RawFd, vcpu_id: u32) {
         };
     }
     let _ = sys::ioctl_raw(vcpu_fd, kvm::KVM_SET_MSRS, &msrs as *const _ as usize);
+    cpuid_applied
 }
 
 fn page_is_non_zero(page: &[u8]) -> bool {
@@ -478,8 +513,19 @@ pub fn write_memory_sparse(vm_fd: RawFd, ram: *const u8, ram_size: u64, path: &s
 }
 
 pub fn mmap_memory_cow(path: &str, ram_size: u64, prefault: bool) -> io::Result<*mut u8> {
+    mmap_memory_cow_at(std::ptr::null_mut(), path, ram_size, prefault)
+}
+
+/// Map snapshot `memory-ranges` CoW, optionally over an existing pre-registered KVM memslot
+/// via `MAP_FIXED` to avoid `KVM_SET_USER_MEMORY_REGION` (`synchronize_srcu`).
+pub fn mmap_memory_cow_at(target: *mut u8, path: &str, ram_size: u64, prefault: bool) -> io::Result<*mut u8> {
     let fd = sys::open_path(path, sys::O_RDONLY | sys::O_CLOEXEC, 0)?;
-    let ptr = sys::mmap(std::ptr::null_mut(), ram_size as usize, sys::PROT_READ | sys::PROT_WRITE, sys::MAP_PRIVATE, fd, 0);
+    let flags = if target.is_null() {
+        sys::MAP_PRIVATE
+    } else {
+        sys::MAP_PRIVATE | sys::MAP_FIXED
+    };
+    let ptr = sys::mmap(target, ram_size as usize, sys::PROT_READ | sys::PROT_WRITE, flags, fd, 0);
     sys::close_fd(fd);
     let ptr = ptr?;
     sys::madvise(ptr, ram_size as usize, sys::MADV_DONTDUMP);

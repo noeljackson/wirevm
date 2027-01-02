@@ -406,6 +406,27 @@ pub fn register_guest_memory(vm_fd: RawFd, ram: *mut u8, mem_size: u64, log_dirt
     Ok(())
 }
 
+pub fn unregister_guest_memory(vm_fd: RawFd, mem_size: u64) {
+    let reg0 = KvmUserspaceMemoryRegion {
+        slot: 0,
+        flags: 0,
+        guest_phys_addr: 0,
+        memory_size: 0,
+        userspace_addr: 0,
+    };
+    let _ = sys::ioctl_raw(vm_fd, KVM_SET_USER_MEMORY_REGION, &reg0 as *const _ as usize);
+    if mem_size > PCI_MMIO_HOLE_START {
+        let reg1 = KvmUserspaceMemoryRegion {
+            slot: 1,
+            flags: 0,
+            guest_phys_addr: PCI_MMIO_HOLE_END,
+            memory_size: 0,
+            userspace_addr: 0,
+        };
+        let _ = sys::ioctl_raw(vm_fd, KVM_SET_USER_MEMORY_REGION, &reg1 as *const _ as usize);
+    }
+}
+
 pub fn setup_cpuid(kvm_fd: RawFd, vcpu_fd: RawFd, vcpu_id: u32, num_vcpus: u32, nested: bool) -> io::Result<()> {
     let mut cpuid = KvmCpuid2Buf {
         nent: 256,
@@ -457,10 +478,19 @@ pub static G_STAT_BLK_WRITE_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static G_STAT_VSOCK_TX_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static G_STAT_VSOCK_RX_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static G_STAT_RESTORES: AtomicU64 = AtomicU64::new(0);
+static G_SIGNALS_INSTALLED: AtomicU32 = AtomicU32::new(0);
 
 extern "C" fn sigusr1_handler(_: i32) {}
 extern "C" fn sigterm_handler(_: i32) {
     request_shutdown();
+}
+
+pub fn install_signals_once() {
+    if G_SIGNALS_INSTALLED.swap(1, Ordering::AcqRel) == 0 {
+        sys::install_signal_handler(sys::SIGUSR1 as i32, sigusr1_handler);
+        sys::install_signal_handler(sys::SIGTERM as i32, sigterm_handler);
+        sys::install_signal_handler(sys::SIGINT as i32, sigterm_handler);
+    }
 }
 
 pub fn vcpu_signals_init(boot_vcpus: u32, max_vcpus: u32) {
@@ -476,9 +506,7 @@ pub fn vcpu_signals_init(boot_vcpus: u32, max_vcpus: u32) {
     for f in &G_VCPU_FDS {
         f.store(-1, Ordering::Release);
     }
-    sys::install_signal_handler(sys::SIGUSR1 as i32, sigusr1_handler);
-    sys::install_signal_handler(sys::SIGTERM as i32, sigterm_handler);
-    sys::install_signal_handler(sys::SIGINT as i32, sigterm_handler);
+    install_signals_once();
 }
 
 pub fn vcpu_register_self(vcpu_id: u32, vcpu_fd: RawFd) {
